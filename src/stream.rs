@@ -1,0 +1,366 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bytes::Bytes;
+use tokio::sync::{Mutex, Notify, mpsc};
+
+use crate::error::{RemoteError, Result, RpcError};
+use crate::wire::{
+    HIGH_WATER_MARK, Message, STREAM_DATA, STREAM_DESTROY, STREAM_END, STREAM_ERROR, STREAM_PAUSE,
+    STREAM_RESUME,
+};
+
+#[derive(Debug)]
+enum Chunk {
+    Data(Bytes),
+    End,
+    Err(RpcError),
+}
+
+struct InboxState {
+    queue: VecDeque<Chunk>,
+    buffered: usize,
+    paused: bool,
+    closed: bool,
+}
+
+/// Shared state for an incoming stream owned by the session reader and the consumer.
+pub(crate) struct IncomingStreamInner {
+    id: u64,
+    direction: u64,
+    max_buffered_bytes: usize,
+    state: Mutex<InboxState>,
+    notify: Notify,
+    outbound: mpsc::UnboundedSender<Message>,
+    send_cancel_on_drop: bool,
+}
+
+impl IncomingStreamInner {
+    pub(crate) fn new(
+        id: u64,
+        direction: u64,
+        max_buffered_bytes: usize,
+        outbound: mpsc::UnboundedSender<Message>,
+        send_cancel_on_drop: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            direction,
+            max_buffered_bytes,
+            state: Mutex::new(InboxState {
+                queue: VecDeque::new(),
+                buffered: 0,
+                paused: false,
+                closed: false,
+            }),
+            notify: Notify::new(),
+            outbound,
+            send_cancel_on_drop,
+        })
+    }
+
+    pub(crate) async fn push_data(&self, data: Bytes) -> Result<()> {
+        let mut st = self.state.lock().await;
+        if st.closed {
+            return Ok(());
+        }
+        let next_buf = st.buffered.saturating_add(data.len());
+        if next_buf > self.max_buffered_bytes {
+            st.closed = true;
+            st.queue.push_back(Chunk::Err(RpcError::StreamOverflow {
+                buffered: next_buf,
+                limit: self.max_buffered_bytes,
+            }));
+            self.notify.notify_waiters();
+            return Err(RpcError::StreamOverflow {
+                buffered: next_buf,
+                limit: self.max_buffered_bytes,
+            });
+        }
+        st.buffered = next_buf;
+        st.queue.push_back(Chunk::Data(data));
+        let should_pause = !st.paused && st.buffered >= HIGH_WATER_MARK;
+        if should_pause {
+            st.paused = true;
+        }
+        drop(st);
+        if should_pause {
+            let _ = self.outbound.send(Message::Stream {
+                id: self.id,
+                flags: self.direction | STREAM_PAUSE,
+                error: None,
+                data: None,
+            });
+        }
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) async fn push_end(&self) {
+        let mut st = self.state.lock().await;
+        if st.closed {
+            return;
+        }
+        st.closed = true;
+        st.queue.push_back(Chunk::End);
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) async fn push_error(&self, err: RpcError) {
+        let mut st = self.state.lock().await;
+        if st.closed {
+            return;
+        }
+        st.closed = true;
+        st.queue.push_back(Chunk::Err(err));
+        drop(st);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Consumer handle for a streaming `bare-rpc` request body or response body.
+/// Dropping before end-of-stream sends `STREAM | DESTROY` (and `CANCEL` when
+/// configured on a client response stream) so the peer aborts production promptly.
+pub struct IncomingStream {
+    inner: Arc<IncomingStreamInner>,
+    finished: bool,
+}
+
+impl IncomingStream {
+    pub(crate) fn new(inner: Arc<IncomingStreamInner>) -> Self {
+        Self {
+            inner,
+            finished: false,
+        }
+    }
+
+    /// Reads the next chunk from the stream, or `None` on clean EOF.
+    pub async fn next(&mut self) -> Option<Result<Bytes>> {
+        if self.finished {
+            return None;
+        }
+        loop {
+            let notified = self.inner.notify.notified();
+            {
+                let mut st = self.inner.state.lock().await;
+                if let Some(chunk) = st.queue.pop_front() {
+                    match chunk {
+                        Chunk::Data(bytes) => {
+                            st.buffered = st.buffered.saturating_sub(bytes.len());
+                            let should_resume = st.paused && st.buffered <= HIGH_WATER_MARK / 2;
+                            if should_resume {
+                                st.paused = false;
+                            }
+                            drop(st);
+                            if should_resume {
+                                let _ = self.inner.outbound.send(Message::Stream {
+                                    id: self.inner.id,
+                                    flags: self.inner.direction | STREAM_RESUME,
+                                    error: None,
+                                    data: None,
+                                });
+                            }
+                            return Some(Ok(bytes));
+                        }
+                        Chunk::End => {
+                            self.finished = true;
+                            return None;
+                        }
+                        Chunk::Err(err) => {
+                            self.finished = true;
+                            return Some(Err(err));
+                        }
+                    }
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Explicitly cancels the stream with `reason`, notifying the remote peer immediately.
+    pub fn cancel(mut self, reason: RemoteError) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.send_abort(reason);
+    }
+
+    fn send_abort(&self, reason: RemoteError) {
+        if self.inner.send_cancel_on_drop {
+            let _ = self.inner.outbound.send(Message::Cancel {
+                id: self.inner.id,
+                error: reason.clone(),
+            });
+        }
+        let _ = self.inner.outbound.send(Message::Stream {
+            id: self.inner.id,
+            flags: self.inner.direction | STREAM_DESTROY | STREAM_ERROR,
+            error: Some(reason),
+            data: None,
+        });
+    }
+}
+
+impl Drop for IncomingStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.send_abort(RemoteError::cancelled("stream dropped"));
+        }
+    }
+}
+
+/// Shared flow-control state for an outbound stream (pause/resume/destroy).
+pub(crate) struct OutgoingStreamInner {
+    paused: AtomicBool,
+    destroyed: AtomicBool,
+    notify: Notify,
+}
+
+impl OutgoingStreamInner {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            paused: AtomicBool::new(false),
+            destroyed: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        if !paused {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn mark_destroyed(&self) {
+        self.destroyed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::SeqCst)
+    }
+}
+
+/// Producer handle for writing streaming chunks (`STREAM | DATA`) with automatic
+/// peer backpressure (`PAUSE`/`RESUME`) and cancellation awareness.
+pub struct OutgoingStream {
+    id: u64,
+    direction: u64,
+    inner: Arc<OutgoingStreamInner>,
+    outbound: mpsc::UnboundedSender<Message>,
+    ended: bool,
+}
+
+impl OutgoingStream {
+    pub(crate) fn new(
+        id: u64,
+        direction: u64,
+        inner: Arc<OutgoingStreamInner>,
+        outbound: mpsc::UnboundedSender<Message>,
+    ) -> Self {
+        Self {
+            id,
+            direction,
+            inner,
+            outbound,
+            ended: false,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.ended || self.inner.is_destroyed()
+    }
+
+    /// Resolves as soon as the peer cancels or destroys this stream.
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            if self.inner.is_destroyed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Writes one chunk, waiting if the peer sent `PAUSE`, and failing if the
+    /// peer cancelled or destroyed the stream.
+    pub async fn write(&mut self, data: Bytes) -> Result<()> {
+        if self.ended {
+            return Err(RpcError::AlreadySent);
+        }
+        loop {
+            if self.inner.is_destroyed() {
+                self.ended = true;
+                return Err(RpcError::Cancelled(RemoteError::cancelled(
+                    "peer closed stream",
+                )));
+            }
+            if !self.inner.paused.load(Ordering::SeqCst) {
+                break;
+            }
+            self.inner.notify.notified().await;
+        }
+        self.outbound
+            .send(Message::Stream {
+                id: self.id,
+                flags: self.direction | STREAM_DATA,
+                error: None,
+                data: Some(data),
+            })
+            .map_err(|_| RpcError::Closed)
+    }
+
+    /// Ends the stream cleanly (`STREAM | END`).
+    pub async fn finish(mut self) -> Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        self.ended = true;
+        if self.inner.is_destroyed() {
+            return Ok(());
+        }
+        self.outbound
+            .send(Message::Stream {
+                id: self.id,
+                flags: self.direction | STREAM_END,
+                error: None,
+                data: None,
+            })
+            .map_err(|_| RpcError::Closed)
+    }
+
+    /// Aborts the stream with an error (`STREAM | DESTROY | ERROR`).
+    pub async fn abort(mut self, err: RemoteError) -> Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        self.ended = true;
+        self.outbound
+            .send(Message::Stream {
+                id: self.id,
+                flags: self.direction | STREAM_DESTROY | STREAM_ERROR,
+                error: Some(err),
+                data: None,
+            })
+            .map_err(|_| RpcError::Closed)
+    }
+}
+
+impl Drop for OutgoingStream {
+    fn drop(&mut self) {
+        if !self.ended && !self.inner.is_destroyed() {
+            self.ended = true;
+            let _ = self.outbound.send(Message::Stream {
+                id: self.id,
+                flags: self.direction | STREAM_END,
+                error: None,
+                data: None,
+            });
+        }
+    }
+}

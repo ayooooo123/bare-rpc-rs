@@ -1,0 +1,22 @@
+[package]
+name = "bare-rpc-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+description = "Wire-compatible Rust implementation of Holepunch bare-rpc (librpc ABI) with streaming, backpressure, and cancellation"
+keywords = ["bare", "rpc", "holepunch", "compact-encoding", "ipc"]
+categories = ["network-programming"]
+
+[lib]
+name = "bare_rpc"
+
+[dependencies]
+bytes = "1"
+compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs", rev = "4569c81973fce378d6b214939b341cf9ec46ce0d" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync"] }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

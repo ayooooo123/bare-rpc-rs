@@ -1,0 +1,337 @@
+//! Cross-language wire conformance tests against `holepunchto/bare-rpc-test`
+//! fixtures plus live session tests (unary, streaming, backpressure, CANCEL = 4).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bare_rpc::{
+    Bytes, CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, RemoteError, Rpc,
+    RpcError, decode_frame, encode_frame,
+};
+use serde::Deserialize;
+use tokio::sync::{Notify, mpsc};
+
+fn from_hex(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0, "odd hex string");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+        .collect()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorDesc {
+    message: String,
+    code: String,
+    errno: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MsgDesc {
+    #[serde(rename = "type")]
+    msg_type: u64,
+    id: u64,
+    command: Option<u64>,
+    stream: Option<u64>,
+    error: Option<ErrorDesc>,
+    data: Option<String>,
+}
+
+impl MsgDesc {
+    fn into_message(self) -> Message {
+        let data = self.data.map(|h| Bytes::from(from_hex(&h)));
+        let error = self.error.map(|e| RemoteError {
+            message: e.message,
+            code: e.code,
+            errno: e.errno,
+        });
+        match self.msg_type {
+            1 => Message::Request {
+                id: self.id,
+                command: self.command.unwrap_or(0),
+                stream: self.stream.unwrap_or(0),
+                data,
+            },
+            2 => Message::Response {
+                id: self.id,
+                stream: self.stream.unwrap_or(0),
+                error,
+                data,
+            },
+            3 => Message::Stream {
+                id: self.id,
+                flags: self.stream.unwrap_or(0),
+                error,
+                data,
+            },
+            4 => Message::Cancel {
+                id: self.id,
+                error: error.unwrap_or_else(|| RemoteError::new("")),
+            },
+            other => panic!("unexpected fixture type {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageEntry {
+    note: String,
+    descriptor: MsgDesc,
+}
+
+fn fixtures_dir() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures"))
+}
+
+fn verify_roundtrip_family(family: &str) {
+    let frames_raw = std::fs::read_to_string(fixtures_dir().join(family).join("frames.json"))
+        .expect("read frames.json");
+    let msgs_raw = std::fs::read_to_string(fixtures_dir().join(family).join("messages.json"))
+        .expect("read messages.json");
+    let frames: Vec<String> = serde_json::from_str(&frames_raw).expect("parse frames");
+    let msgs: Vec<MessageEntry> = serde_json::from_str(&msgs_raw).expect("parse messages");
+    assert_eq!(frames.len(), msgs.len(), "fixture count mismatch in {family}");
+
+    for (idx, (hex_frame, entry)) in frames.into_iter().zip(msgs.into_iter()).enumerate() {
+        let expected_bytes = Bytes::from(from_hex(&hex_frame));
+        let expected_msg = entry.descriptor.into_message();
+
+        let (decoded, consumed) = decode_frame(expected_bytes.clone(), DEFAULT_MAX_FRAME_SIZE)
+            .unwrap_or_else(|e| panic!("{family}[{idx}] ({}) decode failed: {e}", entry.note));
+        assert_eq!(
+            consumed,
+            expected_bytes.len(),
+            "{family}[{idx}] ({}) consumed mismatch",
+            entry.note
+        );
+        assert_eq!(
+            decoded, expected_msg,
+            "{family}[{idx}] ({}) decoded mismatch",
+            entry.note
+        );
+
+        let reencoded = encode_frame(&expected_msg);
+        assert_eq!(
+            to_hex(&reencoded),
+            hex_frame,
+            "{family}[{idx}] ({}) re-encode hex mismatch",
+            entry.note
+        );
+    }
+}
+
+#[test]
+fn conformance_envelope() {
+    verify_roundtrip_family("envelope");
+}
+
+#[test]
+fn conformance_error() {
+    verify_roundtrip_family("error");
+}
+
+#[test]
+fn conformance_boundary() {
+    verify_roundtrip_family("boundary");
+}
+
+#[test]
+fn conformance_decode_only() {
+    #[derive(Deserialize)]
+    struct CaseInput {
+        bytes: String,
+    }
+    #[derive(Deserialize)]
+    struct Case {
+        id: String,
+        input: CaseInput,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        decodes: MsgDesc,
+    }
+
+    let cases: Vec<Case> = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("decode-only/cases.json")).unwrap(),
+    )
+    .unwrap();
+    let answers: HashMap<String, Answer> = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("decode-only/answers.json")).unwrap(),
+    )
+    .unwrap();
+
+    for case in cases {
+        let raw = Bytes::from(from_hex(&case.input.bytes));
+        let (decoded, consumed) = decode_frame(raw.clone(), DEFAULT_MAX_FRAME_SIZE)
+            .unwrap_or_else(|e| panic!("decode-only {} failed: {e}", case.id));
+        assert_eq!(consumed, raw.len());
+        let expected = answers.get(&case.id).unwrap();
+        assert_eq!(
+            decoded,
+            MsgDesc {
+                msg_type: expected.decodes.msg_type,
+                id: expected.decodes.id,
+                command: expected.decodes.command,
+                stream: expected.decodes.stream,
+                error: expected.decodes.error.as_ref().map(|e| ErrorDesc {
+                    message: e.message.clone(),
+                    code: e.code.clone(),
+                    errno: e.errno,
+                }),
+                data: expected.decodes.data.clone(),
+            }
+            .into_message(),
+            "decode-only {} mismatch",
+            case.id
+        );
+    }
+}
+
+#[test]
+fn conformance_negative() {
+    #[derive(Deserialize)]
+    struct CaseInput {
+        bytes: String,
+    }
+    #[derive(Deserialize)]
+    struct Case {
+        id: String,
+        input: CaseInput,
+    }
+
+    let cases: Vec<Case> = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("negative/cases.json")).unwrap(),
+    )
+    .unwrap();
+    for case in cases {
+        let raw = Bytes::from(from_hex(&case.input.bytes));
+        let res = decode_frame(raw, DEFAULT_MAX_FRAME_SIZE);
+        assert!(
+            res.is_err(),
+            "negative case {} unexpectedly decoded: {:?}",
+            case.id,
+            res
+        );
+    }
+}
+
+#[test]
+fn conformance_sequence() {
+    #[derive(Deserialize)]
+    struct SeqAnswer {
+        hex: String,
+        decodes: Vec<MsgDesc>,
+    }
+
+    let answers: HashMap<String, SeqAnswer> = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("sequence/answers.json")).unwrap(),
+    )
+    .unwrap();
+
+    for (name, seq) in answers {
+        let raw = from_hex(&seq.hex);
+        // Feed 1 byte at a time to stress chunk boundaries in FrameSplitter.
+        let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+        let mut got = Vec::new();
+        for b in &raw {
+            got.extend(splitter.push(&[*b]).unwrap());
+        }
+        assert!(!splitter.has_partial(), "sequence {name} left partial bytes");
+        let expected: Vec<Message> = seq.decodes.into_iter().map(MsgDesc::into_message).collect();
+        assert_eq!(got, expected, "sequence {name} mismatch");
+    }
+}
+
+#[test]
+fn cancel_v2_roundtrip() {
+    let msg = Message::Cancel {
+        id: 42,
+        error: RemoteError::with_code("aborted by client", "CANCELLED", 0),
+    };
+    let encoded = encode_frame(&msg);
+    let (decoded, consumed) = decode_frame(encoded.clone(), DEFAULT_MAX_FRAME_SIZE).unwrap();
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(decoded, msg);
+}
+
+#[tokio::test]
+async fn live_session_unary_streaming_and_cancel() {
+    let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+    let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+
+    let server_cancelled = Arc::new(Notify::new());
+    let server_cancelled_clone = Arc::clone(&server_cancelled);
+
+    let mut router = CommandRouter::new();
+    // cmd 1: echo unary
+    router.on_request(1, |mut req| async move {
+        let data = req.into_data();
+        let _ = req.reply(data);
+    });
+    // cmd 2: stream 32 chunks of 4 KiB
+    router.on_request(2, |req| async move {
+        let mut out = req.create_response_stream().await.unwrap();
+        for i in 0u8..32 {
+            out.write(Bytes::from(vec![i; 4096])).await.unwrap();
+        }
+        out.finish().await.unwrap();
+    });
+    // cmd 3: infinite stream cancelled by client
+    router.on_request(3, move |req| {
+        let notified = Arc::clone(&server_cancelled_clone);
+        async move {
+            let cancel = req.cancel_signal();
+            let mut out = req.create_response_stream().await.unwrap();
+            let _ = out.write(Bytes::from_static(b"first-chunk")).await;
+            cancel.cancelled().await;
+            notified.notify_one();
+        }
+    });
+
+    let _server = Rpc::from_channels(s2c_tx, c2s_rx, Arc::new(router), Options::default());
+    let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
+
+    // 1. Unary echo
+    let reply = client.request(1, Bytes::from_static(b"hello-rpc")).await.unwrap();
+    assert_eq!(reply, Bytes::from_static(b"hello-rpc"));
+
+    // 2. Streaming 128 KiB with automatic PAUSE/RESUME backpressure
+    let mut stream = client.request_stream(2, Bytes::new()).await.unwrap();
+    let mut total = 0usize;
+    let mut idx = 0u8;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.unwrap();
+        assert_eq!(chunk.len(), 4096);
+        assert!(chunk.iter().all(|&b| b == idx));
+        idx += 1;
+        total += chunk.len();
+    }
+    assert_eq!(total, 32 * 4096);
+
+    // 3. Mid-stream cancel propagates CANCEL = 4 promptly
+    let mut cancel_stream = client.request_stream(3, Bytes::new()).await.unwrap();
+    let first = cancel_stream.next().await.unwrap().unwrap();
+    assert_eq!(first, Bytes::from_static(b"first-chunk"));
+    drop(cancel_stream);
+    tokio::time::timeout(Duration::from_secs(1), server_cancelled.notified())
+        .await
+        .expect("server handler must observe CANCEL promptly");
+
+    // 4. Unknown command returns RemoteError
+    let err = client.request(999, Bytes::new()).await.unwrap_err();
+    match err {
+        RpcError::Remote(re) => assert_eq!(re.code, "UNKNOWN_COMMAND"),
+        other => panic!("expected Remote UNKNOWN_COMMAND, got {other:?}"),
+    }
+}
