@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use bare_rpc::{
     Bytes, CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, RemoteError, Rpc,
-    RpcError, decode_frame, encode_frame,
+    RpcError, STREAM_DESTROY, STREAM_ERROR, STREAM_PAUSE, STREAM_RESPONSE, decode_frame,
+    encode_frame,
 };
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
@@ -334,4 +335,197 @@ async fn live_session_unary_streaming_and_cancel() {
         RpcError::Remote(re) => assert_eq!(re.code, "UNKNOWN_COMMAND"),
         other => panic!("expected Remote UNKNOWN_COMMAND, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn stream_destroy_without_cancel_does_not_deadlock_session() {
+    let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+    let (s2c_tx, mut s2c_rx) = mpsc::unbounded_channel();
+
+    let server_destroyed = Arc::new(Notify::new());
+    let server_destroyed_clone = Arc::clone(&server_destroyed);
+
+    let mut router = CommandRouter::new();
+    router.on_request(1, |mut req| async move {
+        let data = req.into_data();
+        let _ = req.reply(data);
+    });
+    router.on_request(2, move |req| {
+        let notified = Arc::clone(&server_destroyed_clone);
+        async move {
+            let mut out = req.create_response_stream().await.unwrap();
+            let _ = out.write(Bytes::from_static(b"chunk-0")).await;
+            out.cancelled().await;
+            notified.notify_one();
+        }
+    });
+
+    let _server = Rpc::from_channels(s2c_tx, c2s_rx, Arc::new(router), Options::default());
+
+    // Open streaming request id=1 without using a Rust Rpc client so we can send
+    // STREAM_RESPONSE | STREAM_DESTROY | STREAM_ERROR directly (as Kotlin/JS peers do).
+    c2s_tx
+        .send(encode_frame(&Message::Request {
+            id: 1,
+            command: 2,
+            stream: 0,
+            data: Some(Bytes::new()),
+        }))
+        .unwrap();
+
+    // Wait until the server has opened the response stream and emitted chunk-0.
+    let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+    let mut saw_chunk = false;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !saw_chunk {
+            let bytes = s2c_rx.recv().await.expect("server channel open");
+            for msg in splitter.push(&bytes).unwrap() {
+                if let Message::Stream { id: 1, data: Some(d), .. } = msg {
+                    if d == Bytes::from_static(b"chunk-0") {
+                        saw_chunk = true;
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("server must emit initial stream chunk");
+
+    // Client destroys the response stream directly (no preceding Message::Cancel).
+    c2s_tx
+        .send(encode_frame(&Message::Stream {
+            id: 1,
+            flags: STREAM_RESPONSE | STREAM_DESTROY | STREAM_ERROR,
+            error: Some(RemoteError::with_code("Cancelled", "CANCELLED", 0)),
+            data: None,
+        }))
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), server_destroyed.notified())
+        .await
+        .expect("server outgoing stream must observe STREAM_DESTROY promptly");
+
+    // Subsequent unary request on the same session must still be processed (no reader deadlock).
+    c2s_tx
+        .send(encode_frame(&Message::Request {
+            id: 2,
+            command: 1,
+            stream: 0,
+            data: Some(Bytes::from_static(b"still-alive")),
+        }))
+        .unwrap();
+
+    let reply = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let bytes = s2c_rx.recv().await.expect("server channel open");
+            for msg in splitter.push(&bytes).unwrap() {
+                if let Message::Response { id: 2, data: Some(d), .. } = msg {
+                    return d;
+                }
+            }
+        }
+    })
+    .await
+    .expect("session reader must remain live after STREAM_DESTROY");
+    assert_eq!(reply, Bytes::from_static(b"still-alive"));
+}
+
+#[tokio::test]
+async fn stream_pause_then_destroy_unblocks_writer_and_keeps_session_live() {
+    let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+    let (s2c_tx, mut s2c_rx) = mpsc::unbounded_channel();
+
+    let writer_exited = Arc::new(Notify::new());
+    let writer_exited_clone = Arc::clone(&writer_exited);
+
+    let mut router = CommandRouter::new();
+    router.on_request(1, |mut req| async move {
+        let data = req.into_data();
+        let _ = req.reply(data);
+    });
+    router.on_request(2, move |req| {
+        let exited = Arc::clone(&writer_exited_clone);
+        async move {
+            let mut out = req.create_response_stream().await.unwrap();
+            loop {
+                if out.write(Bytes::from_static(b"data")).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            exited.notify_one();
+        }
+    });
+
+    let _server = Rpc::from_channels(s2c_tx, c2s_rx, Arc::new(router), Options::default());
+
+    c2s_tx
+        .send(encode_frame(&Message::Request {
+            id: 1,
+            command: 2,
+            stream: 0,
+            data: Some(Bytes::new()),
+        }))
+        .unwrap();
+
+    let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let bytes = s2c_rx.recv().await.expect("server channel open");
+            for msg in splitter.push(&bytes).unwrap() {
+                if matches!(msg, Message::Stream { id: 1, data: Some(_), .. }) {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("server must start streaming");
+
+    // Pause, then destroy the stream.
+    c2s_tx
+        .send(encode_frame(&Message::Stream {
+            id: 1,
+            flags: STREAM_RESPONSE | STREAM_PAUSE,
+            error: None,
+            data: None,
+        }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    c2s_tx
+        .send(encode_frame(&Message::Stream {
+            id: 1,
+            flags: STREAM_RESPONSE | STREAM_DESTROY | STREAM_ERROR,
+            error: Some(RemoteError::with_code("Cancelled", "CANCELLED", 0)),
+            data: None,
+        }))
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), writer_exited.notified())
+        .await
+        .expect("paused writer must exit on STREAM_DESTROY");
+
+    c2s_tx
+        .send(encode_frame(&Message::Request {
+            id: 2,
+            command: 1,
+            stream: 0,
+            data: Some(Bytes::from_static(b"ok")),
+        }))
+        .unwrap();
+
+    let reply = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let bytes = s2c_rx.recv().await.expect("server channel open");
+            for msg in splitter.push(&bytes).unwrap() {
+                if let Message::Response { id: 2, data: Some(d), .. } = msg {
+                    return d;
+                }
+            }
+        }
+    })
+    .await
+    .expect("session must answer subsequent requests after pause+destroy");
+    assert_eq!(reply, Bytes::from_static(b"ok"));
 }
