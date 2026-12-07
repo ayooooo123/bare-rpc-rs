@@ -67,6 +67,8 @@ impl CancelSignal {
     pub async fn cancelled(&self) -> RemoteError {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.cancelled.load(Ordering::SeqCst) {
                 return self
                     .reason
@@ -479,18 +481,24 @@ impl Rpc {
 
                             if is_response {
                                 // Response-direction control frames from client -> server (PAUSE/RESUME/DESTROY)
-                                if let Some(out_inner) =
-                                    outgoing_resp_streams.lock().await.get(&id).cloned()
-                                {
+                                let closing = (flags & (STREAM_DESTROY | STREAM_CLOSE)) != 0;
+                                let maybe_out = {
+                                    let mut map = outgoing_resp_streams.lock().await;
+                                    if closing {
+                                        map.remove(&id)
+                                    } else {
+                                        map.get(&id).cloned()
+                                    }
+                                };
+                                if let Some(out_inner) = maybe_out {
                                     if (flags & STREAM_PAUSE) != 0 {
                                         out_inner.set_paused(true);
                                     }
                                     if (flags & STREAM_RESUME) != 0 {
                                         out_inner.set_paused(false);
                                     }
-                                    if (flags & (STREAM_DESTROY | STREAM_CLOSE)) != 0 {
+                                    if closing {
                                         out_inner.mark_destroyed();
-                                        outgoing_resp_streams.lock().await.remove(&id);
                                     }
                                 }
                                 // Response-direction data/end/error from server -> client
@@ -564,17 +572,16 @@ impl Rpc {
                                 ));
                                 break;
                             }
-                            if let Some(cancel) = active_cancels.lock().await.get(&id).cloned() {
+                            let maybe_cancel = active_cancels.lock().await.get(&id).cloned();
+                            if let Some(cancel) = maybe_cancel {
                                 cancel.trigger(error.clone()).await;
                             }
-                            if let Some(out_inner) =
-                                outgoing_resp_streams.lock().await.remove(&id)
-                            {
+                            let maybe_out = outgoing_resp_streams.lock().await.remove(&id);
+                            if let Some(out_inner) = maybe_out {
                                 out_inner.mark_destroyed();
                             }
-                            if let Some(in_inner) =
-                                incoming_req_streams.lock().await.remove(&id)
-                            {
+                            let maybe_in = incoming_req_streams.lock().await.remove(&id);
+                            if let Some(in_inner) = maybe_in {
                                 in_inner.push_error(RpcError::Cancelled(error)).await;
                             }
                         }

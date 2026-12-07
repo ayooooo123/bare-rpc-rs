@@ -143,6 +143,8 @@ impl IncomingStream {
         }
         loop {
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut st = self.inner.state.lock().await;
                 if let Some(chunk) = st.queue.pop_front() {
@@ -280,6 +282,8 @@ impl OutgoingStream {
     pub async fn cancelled(&self) {
         loop {
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.is_destroyed() {
                 return;
             }
@@ -294,6 +298,9 @@ impl OutgoingStream {
             return Err(RpcError::AlreadySent);
         }
         loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.is_destroyed() {
                 self.ended = true;
                 return Err(RpcError::Cancelled(RemoteError::cancelled(
@@ -303,7 +310,7 @@ impl OutgoingStream {
             if !self.inner.paused.load(Ordering::SeqCst) {
                 break;
             }
-            self.inner.notify.notified().await;
+            notified.await;
         }
         self.outbound
             .send(Message::Stream {
