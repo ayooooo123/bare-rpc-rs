@@ -371,7 +371,6 @@ impl Rpc {
                                     STREAM_REQUEST,
                                     opts.max_buffered_bytes,
                                     rpc_outbound.clone(),
-                                    false,
                                 );
                                 incoming_req_streams
                                     .lock()
@@ -499,6 +498,13 @@ impl Rpc {
                                     }
                                     if closing {
                                         out_inner.mark_destroyed();
+                                        let maybe_cancel = active_cancels.lock().await.get(&id).cloned();
+                                        if let Some(cancel) = maybe_cancel {
+                                            let reason = error
+                                                .clone()
+                                                .unwrap_or_else(|| RemoteError::cancelled("stream destroyed by peer"));
+                                            cancel.trigger(reason).await;
+                                        }
                                     }
                                 }
                                 // Response-direction data/end/error from server -> client
@@ -784,7 +790,6 @@ impl Rpc {
             STREAM_RESPONSE,
             self.opts.max_buffered_bytes,
             self.outbound.clone(),
-            true,
         );
         {
             let mut map = self.pending.lock().await;

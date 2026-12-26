@@ -33,7 +33,6 @@ pub(crate) struct IncomingStreamInner {
     state: Mutex<InboxState>,
     notify: Notify,
     outbound: mpsc::UnboundedSender<Message>,
-    send_cancel_on_drop: bool,
 }
 
 impl IncomingStreamInner {
@@ -42,7 +41,6 @@ impl IncomingStreamInner {
         direction: u64,
         max_buffered_bytes: usize,
         outbound: mpsc::UnboundedSender<Message>,
-        send_cancel_on_drop: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
@@ -56,7 +54,6 @@ impl IncomingStreamInner {
             }),
             notify: Notify::new(),
             outbound,
-            send_cancel_on_drop,
         })
     }
 
@@ -121,8 +118,8 @@ impl IncomingStreamInner {
 }
 
 /// Consumer handle for a streaming `bare-rpc` request body or response body.
-/// Dropping before end-of-stream sends `STREAM | DESTROY` (and `CANCEL` when
-/// configured on a client response stream) so the peer aborts production promptly.
+/// Dropping before end-of-stream sends `STREAM | DESTROY` so the peer aborts production promptly.
+/// It never sends `CANCEL`: `bare-rpc` 1.x (nested in `hrpc` 4.3) closes the channel on that type.
 pub struct IncomingStream {
     inner: Arc<IncomingStreamInner>,
     finished: bool,
@@ -191,12 +188,6 @@ impl IncomingStream {
     }
 
     fn send_abort(&self, reason: RemoteError) {
-        if self.inner.send_cancel_on_drop {
-            let _ = self.inner.outbound.send(Message::Cancel {
-                id: self.inner.id,
-                error: reason.clone(),
-            });
-        }
         let _ = self.inner.outbound.send(Message::Stream {
             id: self.inner.id,
             flags: self.inner.direction | STREAM_DESTROY | STREAM_ERROR,

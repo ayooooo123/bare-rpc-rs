@@ -320,14 +320,14 @@ async fn live_session_unary_streaming_and_cancel() {
     }
     assert_eq!(total, 32 * 4096);
 
-    // 3. Mid-stream cancel propagates CANCEL = 4 promptly
+    // 3. Ending a stream early reaches the server handler promptly
     let mut cancel_stream = client.request_stream(3, Bytes::new()).await.unwrap();
     let first = cancel_stream.next().await.unwrap().unwrap();
     assert_eq!(first, Bytes::from_static(b"first-chunk"));
     drop(cancel_stream);
     tokio::time::timeout(Duration::from_secs(1), server_cancelled.notified())
         .await
-        .expect("server handler must observe CANCEL promptly");
+        .expect("server handler must observe the end promptly");
 
     // 4. Unknown command returns RemoteError
     let err = client.request(999, Bytes::new()).await.unwrap_err();
@@ -335,6 +335,39 @@ async fn live_session_unary_streaming_and_cancel() {
         RpcError::Remote(re) => assert_eq!(re.code, "UNKNOWN_COMMAND"),
         other => panic!("expected Remote UNKNOWN_COMMAND, got {other:?}"),
     }
+}
+
+/// `bare-rpc` 1.x (nested in `hrpc` 4.3) has no CANCEL message: it answers type 4 by closing the channel.
+#[tokio::test]
+async fn ending_a_response_stream_early_sends_only_stream_destroy() {
+    let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel();
+    let (_s2c_tx, s2c_rx) = mpsc::unbounded_channel::<Bytes>();
+    let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
+
+    drop(client.request_stream(1, Bytes::new()).await.unwrap());
+    let explicit = client.request_stream(1, Bytes::new()).await.unwrap();
+    explicit.cancel(RemoteError::cancelled("reader stopped"));
+
+    let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+    let mut destroyed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while destroyed.len() < 2 {
+            let bytes = c2s_rx.recv().await.expect("client channel open");
+            for msg in splitter.push(&bytes).unwrap() {
+                match msg {
+                    Message::Cancel { id, .. } => panic!("CANCEL sent for stream {id}"),
+                    Message::Stream { id, flags, .. } if flags & STREAM_DESTROY != 0 => {
+                        assert_eq!(flags, STREAM_RESPONSE | STREAM_DESTROY | STREAM_ERROR);
+                        destroyed.push(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("both streams must be destroyed");
+    assert_eq!(destroyed, [1, 2]);
 }
 
 #[tokio::test]
