@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use bare_rpc::{
     Bytes, CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, RemoteError, Rpc,
-    RpcError, STREAM_DESTROY, STREAM_ERROR, STREAM_PAUSE, STREAM_RESPONSE, decode_frame,
-    encode_frame,
+    RpcError, STREAM_DESTROY, STREAM_ERROR, STREAM_OPEN, STREAM_PAUSE, STREAM_RESPONSE,
+    decode_frame, encode_frame,
 };
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
@@ -368,6 +368,69 @@ async fn ending_a_response_stream_early_sends_only_stream_destroy() {
     .await
     .expect("both streams must be destroyed");
     assert_eq!(destroyed, [1, 2]);
+}
+
+/// The client gives up before the server handler opens its response stream.
+#[tokio::test]
+async fn ending_a_stream_before_the_server_opens_it_cancels_the_handler() {
+    let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+    let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+    let open = Arc::new(Notify::new());
+    let opened = Arc::clone(&open);
+    let (report_tx, mut report_rx) = mpsc::unbounded_channel();
+
+    let mut router = CommandRouter::new();
+    router.on_request(1, |mut req| async move {
+        let data = req.into_data();
+        let _ = req.reply(data);
+    });
+    router.on_request(2, move |req| {
+        let (opened, report) = (Arc::clone(&opened), report_tx.clone());
+        async move {
+            opened.notified().await;
+            let cancelled = req.is_cancelled();
+            let mut out = req.create_response_stream().await.unwrap();
+            let write = tokio::time::timeout(Duration::from_secs(1), out.write(Bytes::from(vec![0; 65_536])));
+            let _ = report.send((cancelled, matches!(write.await, Ok(Err(_)))));
+        }
+    });
+    let _server = Rpc::from_channels(s2c_tx, c2s_rx, Arc::new(router), Options::default());
+    let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
+
+    drop(client.request_stream(2, Bytes::new()).await.unwrap());
+    // Frames keep their order: once this has its answer, the server has read the destroy.
+    client.request(1, Bytes::new()).await.unwrap();
+    open.notify_one();
+
+    let (cancelled, write_refused) = report_rx.recv().await.unwrap();
+    assert!(cancelled, "the handler must learn that the client left");
+    assert!(write_refused, "a stream that nobody reads must refuse data");
+}
+
+/// The open is already on its way when the client drops the stream.
+#[tokio::test]
+async fn a_late_open_of_a_dropped_stream_is_destroyed_not_accepted() {
+    let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel();
+    let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+    let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
+    drop(client.request_stream(1, Bytes::new()).await.unwrap());
+    let open = Message::Response { id: 1, stream: STREAM_OPEN, error: None, data: None };
+    s2c_tx.send(encode_frame(&open)).unwrap();
+
+    let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+    let mut destroys = 0;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while destroys < 2 {
+            for msg in splitter.push(&c2s_rx.recv().await.unwrap()).unwrap() {
+                if let Message::Stream { flags, .. } = msg {
+                    assert_eq!(flags & STREAM_OPEN, 0, "the client accepted a stream it had dropped");
+                    destroys += usize::from(flags & STREAM_DESTROY != 0);
+                }
+            }
+        }
+    })
+    .await
+    .expect("one destroy for the drop and one for the late open");
 }
 
 #[tokio::test]

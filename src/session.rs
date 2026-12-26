@@ -171,13 +171,15 @@ impl IncomingRequest {
         }
         self.answered = true;
         let inner = OutgoingStreamInner::new();
-        if self.cancel.is_cancelled() {
-            inner.mark_destroyed();
-        }
         self.outgoing_streams
             .lock()
             .await
             .insert(self.id, Arc::clone(&inner));
+        // After the insert: the reader triggers the signal first and then looks for the stream, so one
+        // of the two always sees a destroy that arrives now.
+        if self.cancel.is_cancelled() {
+            inner.mark_destroyed();
+        }
         self.outbound
             .send(Message::Response {
                 id: self.id,
@@ -439,6 +441,14 @@ impl Rpc {
                                 Some(PendingOutbound::Stream(inner)) => {
                                     if let Some(err) = error {
                                         inner.push_error(RpcError::Remote(err)).await;
+                                    } else if stream == STREAM_OPEN && inner.is_abandoned() {
+                                        // The first destroy may have come before the peer had a stream.
+                                        let _ = rpc_outbound.send(Message::Stream {
+                                            id,
+                                            flags: STREAM_RESPONSE | STREAM_DESTROY,
+                                            error: None,
+                                            data: None,
+                                        });
                                     } else if stream == STREAM_OPEN {
                                         // Re-insert so subsequent STREAM frames route to `inner`.
                                         pending_r
@@ -481,6 +491,17 @@ impl Rpc {
                             if is_response {
                                 // Response-direction control frames from client -> server (PAUSE/RESUME/DESTROY)
                                 let closing = (flags & (STREAM_DESTROY | STREAM_CLOSE)) != 0;
+                                // The reader of our stream ends it with DESTROY, maybe before the handler
+                                // has opened it. CLOSE comes from the writer of a stream that we read.
+                                if (flags & STREAM_DESTROY) != 0 {
+                                    let maybe_cancel = active_cancels.lock().await.get(&id).cloned();
+                                    if let Some(cancel) = maybe_cancel {
+                                        let reason = error
+                                            .clone()
+                                            .unwrap_or_else(|| RemoteError::cancelled("stream destroyed by peer"));
+                                        cancel.trigger(reason).await;
+                                    }
+                                }
                                 let maybe_out = {
                                     let mut map = outgoing_resp_streams.lock().await;
                                     if closing {
@@ -498,13 +519,6 @@ impl Rpc {
                                     }
                                     if closing {
                                         out_inner.mark_destroyed();
-                                        let maybe_cancel = active_cancels.lock().await.get(&id).cloned();
-                                        if let Some(cancel) = maybe_cancel {
-                                            let reason = error
-                                                .clone()
-                                                .unwrap_or_else(|| RemoteError::cancelled("stream destroyed by peer"));
-                                            cancel.trigger(reason).await;
-                                        }
                                     }
                                 }
                                 // Response-direction data/end/error from server -> client
@@ -779,7 +793,7 @@ impl Rpc {
     }
 
     /// Sends a request expecting a streaming response (`media-read`, `control-stream`).
-    /// Dropping the returned [`IncomingStream`] before EOF sends `CANCEL = 4`.
+    /// Dropping the returned [`IncomingStream`] before EOF sends `STREAM | DESTROY`.
     pub async fn request_stream(&self, command: u64, data: Bytes) -> Result<IncomingStream> {
         if self.is_closed() {
             return Err(RpcError::Closed);

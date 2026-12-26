@@ -33,6 +33,8 @@ pub(crate) struct IncomingStreamInner {
     state: Mutex<InboxState>,
     notify: Notify,
     outbound: mpsc::UnboundedSender<Message>,
+    /// The consumer ended the stream before its end.
+    abandoned: AtomicBool,
 }
 
 impl IncomingStreamInner {
@@ -54,7 +56,12 @@ impl IncomingStreamInner {
             }),
             notify: Notify::new(),
             outbound,
+            abandoned: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn push_data(&self, data: Bytes) -> Result<()> {
@@ -188,6 +195,7 @@ impl IncomingStream {
     }
 
     fn send_abort(&self, reason: RemoteError) {
+        self.inner.abandoned.store(true, Ordering::SeqCst);
         let _ = self.inner.outbound.send(Message::Stream {
             id: self.inner.id,
             flags: self.inner.direction | STREAM_DESTROY | STREAM_ERROR,
