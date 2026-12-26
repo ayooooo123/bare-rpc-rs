@@ -355,6 +355,68 @@ async fn next_frame(rx: &mut mpsc::UnboundedReceiver<Bytes>) -> Message {
     decode_frame(bytes, DEFAULT_MAX_FRAME_SIZE).unwrap().0
 }
 
+fn lifecycle_pair(router: CommandRouter, max_pending_responses: usize) -> (Rpc, Rpc) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+    let opts = Options {
+        max_pending_responses,
+        ..Options::default()
+    };
+    let server = Rpc::from_channels(peer_tx, rx, Arc::new(router), Options::default());
+    (Rpc::client_from_channels(tx, peer_rx, opts), server)
+}
+
+#[tokio::test]
+async fn capacity_recovers() {
+    let mut router = CommandRouter::new();
+    router.on_request(1, |req| async move {
+        let mut out = req.create_response_stream().await.unwrap();
+        if out.write(Bytes::from_static(b"ready")).await.is_ok() {
+            out.cancelled().await;
+        }
+    });
+    router.on_request(2, |req| async move {
+        req.reply(Bytes::from_static(b"ok")).unwrap();
+    });
+    let (client, _server) = lifecycle_pair(router, 1);
+    for wait_for_open in [false, true] {
+        let mut reader = client.request_stream(1, Bytes::new()).await.unwrap();
+        if wait_for_open {
+            assert_eq!(reader.next().await.unwrap().unwrap(), b"ready"[..]);
+        }
+        drop(reader);
+        let reply = client.request(2, Bytes::new()).await.unwrap();
+        assert_eq!(reply, b"ok"[..]);
+    }
+}
+
+#[tokio::test]
+async fn handed_off_writer_stops() {
+    let (handoff, mut writers) = mpsc::unbounded_channel();
+    let mut router = CommandRouter::new();
+    router.on_request(1, move |req| {
+        let handoff = handoff.clone();
+        async move {
+            let out = req.create_response_stream().await.unwrap();
+            handoff.send(out).unwrap();
+        }
+    });
+    router.on_request(2, |req| async move { req.reply(Bytes::new()).unwrap() });
+    let (client, _server) = lifecycle_pair(router, 2);
+    let mut reader = client.request_stream(1, Bytes::new()).await.unwrap();
+    let mut writer = writers.recv().await.unwrap();
+    writer.write(Bytes::from_static(b"ready")).await.unwrap();
+    assert_eq!(reader.next().await.unwrap().unwrap(), b"ready"[..]);
+    drop(reader);
+    // The reply fences DESTROY without closing the transport.
+    client.request(2, Bytes::new()).await.unwrap();
+    let write = writer.write(Bytes::from_static(b"late")).await;
+    assert!(
+        matches!(write, Err(RpcError::Cancelled(_))),
+        "post-destroy write returned {write:?}"
+    );
+}
+
 #[tokio::test]
 async fn reader_destroys_on_end_close_and_error_without_cancel() {
     for action in [STREAM_END, STREAM_CLOSE, STREAM_CLOSE | STREAM_ERROR] {

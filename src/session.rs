@@ -98,7 +98,7 @@ pub struct IncomingRequest {
     request_stream: Option<IncomingStream>,
     cancel: CancelSignal,
     outbound: mpsc::UnboundedSender<Message>,
-    outgoing_streams: Arc<Mutex<HashMap<u64, Arc<OutgoingStreamInner>>>>,
+    outgoing_streams: Arc<StreamMap<Arc<OutgoingStreamInner>>>,
     answered: bool,
 }
 
@@ -173,13 +173,19 @@ impl IncomingRequest {
         let inner = OutgoingStreamInner::new();
         self.outgoing_streams
             .lock()
-            .await
             .insert(self.id, Arc::clone(&inner));
         // After the insert: the reader triggers the signal first and then looks for the stream, so one
         // of the two always sees a destroy that arrives now.
         if self.cancel.is_cancelled() {
             inner.mark_destroyed();
         }
+        let writer = OutgoingStream::new(
+            self.id,
+            STREAM_RESPONSE,
+            inner,
+            self.outbound.clone(),
+            Arc::clone(&self.outgoing_streams),
+        );
         self.outbound
             .send(Message::Response {
                 id: self.id,
@@ -188,12 +194,7 @@ impl IncomingRequest {
                 data: None,
             })
             .map_err(|_| RpcError::Closed)?;
-        Ok(OutgoingStream::new(
-            self.id,
-            STREAM_RESPONSE,
-            inner,
-            self.outbound.clone(),
-        ))
+        Ok(writer)
     }
 }
 
@@ -283,7 +284,22 @@ impl Handler for CommandRouter {
     }
 }
 
-enum PendingOutbound {
+// Stream handles unregister synchronously in Drop. Never hold a guard across an await.
+pub(crate) struct StreamMap<T>(std::sync::Mutex<HashMap<u64, T>>);
+
+impl<T> StreamMap<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(HashMap::new())))
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, T>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) enum PendingOutbound {
     Unary(oneshot::Sender<Result<Bytes>>),
     Stream(Arc<IncomingStreamInner>),
 }
@@ -296,7 +312,7 @@ pub struct Rpc {
     closed: Arc<AtomicBool>,
     opts: Options,
     outbound: mpsc::UnboundedSender<Message>,
-    pending: Arc<Mutex<HashMap<u64, PendingOutbound>>>,
+    pending: Arc<StreamMap<PendingOutbound>>,
 }
 
 impl Rpc {
@@ -310,12 +326,10 @@ impl Rpc {
     ) -> Self {
         let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<Message>();
         let closed = Arc::new(AtomicBool::new(false));
-        let pending: Arc<Mutex<HashMap<u64, PendingOutbound>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = StreamMap::new();
         let incoming_req_streams: Arc<Mutex<HashMap<u64, Arc<IncomingStreamInner>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let outgoing_resp_streams: Arc<Mutex<HashMap<u64, Arc<OutgoingStreamInner>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let outgoing_resp_streams = StreamMap::new();
         let active_cancels: Arc<Mutex<HashMap<u64, CancelSignal>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -384,7 +398,7 @@ impl Rpc {
                                     error: None,
                                     data: None,
                                 });
-                                Some(IncomingStream::new(inner))
+                                Some(IncomingStream::new(inner, None))
                             } else {
                                 None
                             };
@@ -402,11 +416,9 @@ impl Rpc {
                             };
                             let h = Arc::clone(&handler);
                             let cancels_done = Arc::clone(&active_cancels);
-                            let out_done = Arc::clone(&outgoing_resp_streams);
                             tokio::spawn(async move {
                                 h.handle_request(req).await;
                                 cancels_done.lock().await.remove(&id);
-                                out_done.lock().await.remove(&id);
                             });
                         }
                         Message::Response {
@@ -420,18 +432,32 @@ impl Rpc {
                                     Some(RpcError::MalformedFrame("response with id 0".into()));
                                 break;
                             }
-                            let entry = pending_r.lock().await.remove(&id);
+                            let entry = {
+                                let mut map = pending_r.lock();
+                                // Acknowledge OPEN while still registered. Removing and
+                                // reinserting would race a simultaneous reader drop.
+                                if stream == STREAM_OPEN && error.is_none() {
+                                    // Reject late opens after drop, just like unexpected unary opens.
+                                    let accept =
+                                        matches!(map.get(&id), Some(PendingOutbound::Stream(_)));
+                                    let action = if accept { STREAM_OPEN } else { STREAM_DESTROY };
+                                    let _ = rpc_outbound.send(Message::Stream {
+                                        id,
+                                        flags: STREAM_RESPONSE | action,
+                                        error: None,
+                                        data: None,
+                                    });
+                                    if accept {
+                                        continue;
+                                    }
+                                }
+                                map.remove(&id)
+                            };
                             match entry {
                                 Some(PendingOutbound::Unary(tx_one)) => {
                                     if let Some(err) = error {
                                         let _ = tx_one.send(Err(RpcError::Remote(err)));
                                     } else if stream != 0 {
-                                        let _ = rpc_outbound.send(Message::Stream {
-                                            id,
-                                            flags: STREAM_RESPONSE | STREAM_DESTROY,
-                                            error: None,
-                                            data: None,
-                                        });
                                         let _ = tx_one.send(Err(RpcError::UnexpectedStream));
                                     } else {
                                         let _ = tx_one.send(Ok(data.unwrap_or_default()));
@@ -440,26 +466,6 @@ impl Rpc {
                                 Some(PendingOutbound::Stream(inner)) => {
                                     if let Some(err) = error {
                                         inner.push_error(RpcError::Remote(err)).await;
-                                    } else if stream == STREAM_OPEN && inner.is_destroyed() {
-                                        // The first destroy may have come before the peer had a stream.
-                                        let _ = rpc_outbound.send(Message::Stream {
-                                            id,
-                                            flags: STREAM_RESPONSE | STREAM_DESTROY,
-                                            error: None,
-                                            data: None,
-                                        });
-                                    } else if stream == STREAM_OPEN {
-                                        // Re-insert so subsequent STREAM frames route to `inner`.
-                                        pending_r
-                                            .lock()
-                                            .await
-                                            .insert(id, PendingOutbound::Stream(inner));
-                                        let _ = rpc_outbound.send(Message::Stream {
-                                            id,
-                                            flags: STREAM_RESPONSE | STREAM_OPEN,
-                                            error: None,
-                                            data: None,
-                                        });
                                     } else {
                                         if let Some(bytes) = data
                                             && !bytes.is_empty()
@@ -497,9 +503,7 @@ impl Rpc {
                                         });
                                         cancel.trigger(reason).await;
                                     }
-                                    if let Some(out) =
-                                        outgoing_resp_streams.lock().await.remove(&id)
-                                    {
+                                    if let Some(out) = outgoing_resp_streams.lock().remove(&id) {
                                         out.mark_destroyed();
                                     }
                                 } else if is_request {
@@ -519,7 +523,7 @@ impl Rpc {
                             }
                             if flags & (STREAM_PAUSE | STREAM_RESUME) != 0 {
                                 if is_response
-                                    && let Some(out) = outgoing_resp_streams.lock().await.get(&id)
+                                    && let Some(out) = outgoing_resp_streams.lock().get(&id)
                                 {
                                     out.set_paused(flags & STREAM_PAUSE != 0);
                                 }
@@ -527,7 +531,7 @@ impl Rpc {
                             }
                             let terminal = flags & (STREAM_ERROR | STREAM_END | STREAM_CLOSE) != 0;
                             let reader = if is_response {
-                                let mut map = pending_r.lock().await;
+                                let mut map = pending_r.lock();
                                 match map.get(&id) {
                                     Some(PendingOutbound::Stream(inner)) => {
                                         let inner = Arc::clone(inner);
@@ -574,7 +578,7 @@ impl Rpc {
                             if let Some(cancel) = maybe_cancel {
                                 cancel.trigger(error.clone()).await;
                             }
-                            let maybe_out = outgoing_resp_streams.lock().await.remove(&id);
+                            let maybe_out = outgoing_resp_streams.lock().remove(&id);
                             if let Some(out_inner) = maybe_out {
                                 out_inner.mark_destroyed();
                             }
@@ -602,7 +606,7 @@ impl Rpc {
                 .unwrap_or_else(|| "session closed".into());
 
             // Fail all pending outbound requests and streams.
-            let drained: Vec<_> = pending_r.lock().await.drain().collect();
+            let drained: Vec<_> = pending_r.lock().drain().collect();
             for (_, item) in drained {
                 match item {
                     PendingOutbound::Unary(tx_one) => {
@@ -620,7 +624,7 @@ impl Rpc {
                     .trigger(RemoteError::cancelled(fail_reason.clone()))
                     .await;
             }
-            for (_, out) in outgoing_resp_streams.lock().await.drain() {
+            for (_, out) in outgoing_resp_streams.lock().drain() {
                 out.mark_destroyed();
             }
             for (_, inp) in incoming_req_streams.lock().await.drain() {
@@ -743,7 +747,7 @@ impl Rpc {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            let mut map = self.pending.lock().await;
+            let mut map = self.pending.lock();
             if map.len() >= self.opts.max_pending_responses {
                 return Err(RpcError::TooManyPending {
                     limit: self.opts.max_pending_responses,
@@ -761,7 +765,7 @@ impl Rpc {
             })
             .is_err()
         {
-            self.pending.lock().await.remove(&id);
+            self.pending.lock().remove(&id);
             return Err(RpcError::Closed);
         }
         match rx.await {
@@ -784,7 +788,7 @@ impl Rpc {
             self.outbound.clone(),
         );
         {
-            let mut map = self.pending.lock().await;
+            let mut map = self.pending.lock();
             if map.len() >= self.opts.max_pending_responses {
                 return Err(RpcError::TooManyPending {
                     limit: self.opts.max_pending_responses,
@@ -802,10 +806,10 @@ impl Rpc {
             })
             .is_err()
         {
-            self.pending.lock().await.remove(&id);
+            self.pending.lock().remove(&id);
             return Err(RpcError::Closed);
         }
-        Ok(IncomingStream::new(inner))
+        Ok(IncomingStream::new(inner, Some(Arc::clone(&self.pending))))
     }
 
     /// Sends a fire-and-forget event (`id == 0`).

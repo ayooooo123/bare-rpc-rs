@@ -6,6 +6,7 @@ use bytes::Bytes;
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::error::{RemoteError, Result, RpcError};
+use crate::session::{PendingOutbound, StreamMap};
 use crate::wire::{
     HIGH_WATER_MARK, Message, STREAM_CLOSE, STREAM_DATA, STREAM_DESTROY, STREAM_END, STREAM_ERROR,
     STREAM_PAUSE, STREAM_RESUME,
@@ -149,13 +150,18 @@ impl IncomingStreamInner {
 /// It never sends `CANCEL`: `bare-rpc` 1.x (nested in `hrpc` 4.3) closes the channel on that type.
 pub struct IncomingStream {
     inner: Arc<IncomingStreamInner>,
+    pending: Option<Arc<StreamMap<PendingOutbound>>>,
     finished: bool,
 }
 
 impl IncomingStream {
-    pub(crate) fn new(inner: Arc<IncomingStreamInner>) -> Self {
+    pub(crate) fn new(
+        inner: Arc<IncomingStreamInner>,
+        pending: Option<Arc<StreamMap<PendingOutbound>>>,
+    ) -> Self {
         Self {
             inner,
+            pending,
             finished: false,
         }
     }
@@ -212,6 +218,13 @@ impl IncomingStream {
             return;
         }
         self.finished = true;
+        self.abandon(reason);
+    }
+
+    fn abandon(&self, reason: RemoteError) {
+        if let Some(pending) = &self.pending {
+            pending.lock().remove(&self.inner.id);
+        }
         self.inner.destroy(Some(reason));
     }
 }
@@ -219,8 +232,7 @@ impl IncomingStream {
 impl Drop for IncomingStream {
     fn drop(&mut self) {
         if !self.finished && !self.inner.is_destroyed() {
-            self.inner
-                .destroy(Some(RemoteError::cancelled("stream dropped")));
+            self.abandon(RemoteError::cancelled("stream dropped"));
         }
     }
 }
@@ -265,6 +277,7 @@ pub struct OutgoingStream {
     direction: u64,
     inner: Arc<OutgoingStreamInner>,
     outbound: mpsc::UnboundedSender<Message>,
+    writers: Arc<StreamMap<Arc<OutgoingStreamInner>>>,
     ended: bool,
 }
 
@@ -274,12 +287,14 @@ impl OutgoingStream {
         direction: u64,
         inner: Arc<OutgoingStreamInner>,
         outbound: mpsc::UnboundedSender<Message>,
+        writers: Arc<StreamMap<Arc<OutgoingStreamInner>>>,
     ) -> Self {
         Self {
             id,
             direction,
             inner,
             outbound,
+            writers,
             ended: false,
         }
     }
@@ -372,6 +387,8 @@ impl OutgoingStream {
 
 impl Drop for OutgoingStream {
     fn drop(&mut self) {
+        // A handler can hand its writer to another task before returning.
+        self.writers.lock().remove(&self.id);
         if !self.ended && !self.inner.is_destroyed() {
             self.ended = true;
             let _ = self.outbound.send(Message::Stream {
