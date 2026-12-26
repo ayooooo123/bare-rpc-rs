@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bare_rpc::{
-    Bytes, CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, RemoteError, Rpc,
-    RpcError, STREAM_DESTROY, STREAM_ERROR, STREAM_PAUSE, STREAM_RESPONSE, decode_frame,
-    encode_frame,
+    Bytes, CommandRouter, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, Message, Options, RemoteError,
+    Rpc, RpcError, STREAM_CLOSE, STREAM_DESTROY, STREAM_END, STREAM_ERROR, STREAM_OPEN,
+    STREAM_PAUSE, STREAM_RESPONSE, decode_frame, encode_frame,
 };
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
@@ -102,9 +102,13 @@ fn verify_roundtrip_family(family: &str) {
         .expect("read messages.json");
     let frames: Vec<String> = serde_json::from_str(&frames_raw).expect("parse frames");
     let msgs: Vec<MessageEntry> = serde_json::from_str(&msgs_raw).expect("parse messages");
-    assert_eq!(frames.len(), msgs.len(), "fixture count mismatch in {family}");
+    assert_eq!(
+        frames.len(),
+        msgs.len(),
+        "fixture count mismatch in {family}"
+    );
 
-    for (idx, (hex_frame, entry)) in frames.into_iter().zip(msgs.into_iter()).enumerate() {
+    for (idx, (hex_frame, entry)) in frames.into_iter().zip(msgs).enumerate() {
         let expected_bytes = Bytes::from(from_hex(&hex_frame));
         let expected_msg = entry.descriptor.into_message();
 
@@ -248,7 +252,10 @@ fn conformance_sequence() {
         for b in &raw {
             got.extend(splitter.push(&[*b]).unwrap());
         }
-        assert!(!splitter.has_partial(), "sequence {name} left partial bytes");
+        assert!(
+            !splitter.has_partial(),
+            "sequence {name} left partial bytes"
+        );
         let expected: Vec<Message> = seq.decodes.into_iter().map(MsgDesc::into_message).collect();
         assert_eq!(got, expected, "sequence {name} mismatch");
     }
@@ -304,7 +311,10 @@ async fn live_session_unary_streaming_and_cancel() {
     let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
 
     // 1. Unary echo
-    let reply = client.request(1, Bytes::from_static(b"hello-rpc")).await.unwrap();
+    let reply = client
+        .request(1, Bytes::from_static(b"hello-rpc"))
+        .await
+        .unwrap();
     assert_eq!(reply, Bytes::from_static(b"hello-rpc"));
 
     // 2. Streaming 128 KiB with automatic PAUSE/RESUME backpressure
@@ -320,14 +330,14 @@ async fn live_session_unary_streaming_and_cancel() {
     }
     assert_eq!(total, 32 * 4096);
 
-    // 3. Mid-stream cancel propagates CANCEL = 4 promptly
+    // 3. Ending a stream early reaches the server handler promptly
     let mut cancel_stream = client.request_stream(3, Bytes::new()).await.unwrap();
     let first = cancel_stream.next().await.unwrap().unwrap();
     assert_eq!(first, Bytes::from_static(b"first-chunk"));
     drop(cancel_stream);
     tokio::time::timeout(Duration::from_secs(1), server_cancelled.notified())
         .await
-        .expect("server handler must observe CANCEL promptly");
+        .expect("server handler must observe the end promptly");
 
     // 4. Unknown command returns RemoteError
     let err = client.request(999, Bytes::new()).await.unwrap_err();
@@ -335,6 +345,360 @@ async fn live_session_unary_streaming_and_cancel() {
         RpcError::Remote(re) => assert_eq!(re.code, "UNKNOWN_COMMAND"),
         other => panic!("expected Remote UNKNOWN_COMMAND, got {other:?}"),
     }
+}
+
+async fn next_frame(rx: &mut mpsc::UnboundedReceiver<Bytes>) -> Message {
+    let bytes = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("missing frame")
+        .expect("transport closed");
+    decode_frame(bytes, DEFAULT_MAX_FRAME_SIZE).unwrap().0
+}
+
+fn lifecycle_pair(router: CommandRouter, max_pending_responses: usize) -> (Rpc, Rpc) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+    let opts = Options {
+        max_pending_responses,
+        ..Options::default()
+    };
+    let server = Rpc::from_channels(peer_tx, rx, Arc::new(router), Options::default());
+    (Rpc::client_from_channels(tx, peer_rx, opts), server)
+}
+
+#[tokio::test]
+async fn capacity_recovers() {
+    let mut router = CommandRouter::new();
+    router.on_request(1, |req| async move {
+        let mut out = req.create_response_stream().await.unwrap();
+        if out.write(Bytes::from_static(b"ready")).await.is_ok() {
+            out.cancelled().await;
+        }
+    });
+    router.on_request(2, |req| async move {
+        req.reply(Bytes::from_static(b"ok")).unwrap();
+    });
+    let (client, _server) = lifecycle_pair(router, 1);
+    for wait_for_open in [false, true] {
+        let mut reader = client.request_stream(1, Bytes::new()).await.unwrap();
+        if wait_for_open {
+            assert_eq!(reader.next().await.unwrap().unwrap(), b"ready"[..]);
+        }
+        drop(reader);
+        let reply = client.request(2, Bytes::new()).await.unwrap();
+        assert_eq!(reply, b"ok"[..]);
+    }
+}
+
+#[tokio::test]
+async fn handed_off_writer_stops() {
+    let (handoff, mut writers) = mpsc::unbounded_channel();
+    let mut router = CommandRouter::new();
+    router.on_request(1, move |req| {
+        let handoff = handoff.clone();
+        async move {
+            let out = req.create_response_stream().await.unwrap();
+            handoff.send(out).unwrap();
+        }
+    });
+    router.on_request(2, |req| async move { req.reply(Bytes::new()).unwrap() });
+    let (client, _server) = lifecycle_pair(router, 2);
+    let mut reader = client.request_stream(1, Bytes::new()).await.unwrap();
+    let mut writer = writers.recv().await.unwrap();
+    writer.write(Bytes::from_static(b"ready")).await.unwrap();
+    assert_eq!(reader.next().await.unwrap().unwrap(), b"ready"[..]);
+    drop(reader);
+    // The reply fences DESTROY without closing the transport.
+    client.request(2, Bytes::new()).await.unwrap();
+    let write = writer.write(Bytes::from_static(b"late")).await;
+    assert!(
+        matches!(write, Err(RpcError::Cancelled(_))),
+        "post-destroy write returned {write:?}"
+    );
+}
+
+#[tokio::test]
+async fn reader_destroys_on_end_close_and_error_without_cancel() {
+    for action in [STREAM_END, STREAM_CLOSE, STREAM_CLOSE | STREAM_ERROR] {
+        let (tx, mut frames) = mpsc::unbounded_channel();
+        let (peer, rx) = mpsc::unbounded_channel();
+        let client = Rpc::client_from_channels(tx, rx, Options::default());
+        let mut reader = client.request_stream(1, Bytes::new()).await.unwrap();
+        assert!(matches!(
+            next_frame(&mut frames).await,
+            Message::Request { id: 1, .. }
+        ));
+        let error = (action & STREAM_ERROR != 0).then(|| RemoteError::new("write failed"));
+        peer.send(encode_frame(&Message::Stream {
+            id: 1,
+            flags: STREAM_RESPONSE | action,
+            error: error.clone(),
+            data: None,
+        }))
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), reader.next())
+            .await
+            .unwrap();
+        match &error {
+            Some(err) => assert!(matches!(result, Some(Err(RpcError::Remote(e))) if &e == err)),
+            None => assert!(result.is_none()),
+        }
+        drop(reader);
+        // The following event fences the stream frames, including any stray CANCEL.
+        client.event(2, Bytes::new()).unwrap();
+        assert_eq!(
+            next_frame(&mut frames).await,
+            Message::Stream {
+                id: 1,
+                flags: STREAM_RESPONSE | STREAM_DESTROY | (action & STREAM_ERROR),
+                error,
+                data: None,
+            }
+        );
+        assert!(matches!(
+            next_frame(&mut frames).await,
+            Message::Request { id: 0, .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn transport_eof_wakes_pending_reader() {
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let (peer, rx) = mpsc::unbounded_channel();
+    let client = Rpc::client_from_channels(tx, rx, Options::default());
+    let mut reader = client.request_stream(1, Bytes::new()).await.unwrap();
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Request { .. }
+    ));
+    drop(peer);
+    let result = tokio::time::timeout(Duration::from_secs(1), reader.next())
+        .await
+        .unwrap();
+    assert!(matches!(result, Some(Err(RpcError::Closed))));
+    assert!(reader.next().await.is_none());
+}
+
+#[tokio::test]
+async fn writer_abort_reaches_reader_without_cancelling_opposite_request() {
+    let (a_tx, a_rx) = mpsc::unbounded_channel();
+    let (b_tx, b_rx) = mpsc::unbounded_channel();
+    let (hold, mut held) = mpsc::unbounded_channel();
+    let mut a_router = CommandRouter::new();
+    a_router.on_request(1, move |req| {
+        let hold = hold.clone();
+        async move {
+            let signal = req.cancel_signal();
+            let out = req.create_response_stream().await.unwrap();
+            let done = Arc::new(Notify::new());
+            hold.send((signal, out, done.clone())).unwrap();
+            done.notified().await;
+        }
+    });
+    let mut b_router = CommandRouter::new();
+    b_router.on_request(1, |req| async move {
+        let out = req.create_response_stream().await.unwrap();
+        out.abort(RemoteError::new("write failed")).await.unwrap();
+    });
+    let a = Rpc::from_channels(a_tx, b_rx, Arc::new(a_router), Options::default());
+    let b = Rpc::from_channels(b_tx, a_rx, Arc::new(b_router), Options::default());
+
+    let mut from_a = b.request_stream(1, Bytes::new()).await.unwrap();
+    let (signal, out, done) = held.recv().await.unwrap();
+    let mut from_b = a.request_stream(1, Bytes::new()).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), from_b.next())
+        .await
+        .unwrap();
+    assert!(matches!(error, Some(Err(RpcError::Remote(e))) if e.message == "write failed"));
+    assert!(
+        !signal.is_cancelled(),
+        "writer abort cancelled unrelated handler"
+    );
+    assert!(!out.is_closed(), "writer close destroyed unrelated writer");
+    out.finish().await.unwrap();
+    done.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), from_a.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn reader_destroy_does_not_end_opposite_reader() {
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let (peer, rx) = mpsc::unbounded_channel();
+    let client = Rpc::client_from_channels(tx, rx, Options::default());
+    let mut reader = client.request_stream(1, Bytes::new()).await.unwrap();
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Request { .. }
+    ));
+    for action in [STREAM_DESTROY, STREAM_DESTROY | STREAM_ERROR, STREAM_END] {
+        peer.send(encode_frame(&Message::Stream {
+            id: 1,
+            flags: STREAM_RESPONSE | action,
+            error: (action & STREAM_ERROR != 0).then(|| RemoteError::cancelled("stopped")),
+            data: None,
+        }))
+        .unwrap();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(1), reader.next())
+        .await
+        .unwrap();
+    assert!(result.is_none(), "reader got opposite destroy: {result:?}");
+}
+
+/// `bare-rpc` 1.x (nested in `hrpc` 4.3) has no CANCEL message: it answers type 4 by closing the channel.
+#[tokio::test]
+async fn ending_a_response_stream_early_sends_only_stream_destroy() {
+    let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel();
+    let (_s2c_tx, s2c_rx) = mpsc::unbounded_channel::<Bytes>();
+    let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
+
+    drop(client.request_stream(1, Bytes::new()).await.unwrap());
+    let explicit = client.request_stream(1, Bytes::new()).await.unwrap();
+    explicit.cancel(RemoteError::cancelled("reader stopped"));
+
+    let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+    let mut destroyed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while destroyed.len() < 2 {
+            let bytes = c2s_rx.recv().await.expect("client channel open");
+            for msg in splitter.push(&bytes).unwrap() {
+                match msg {
+                    Message::Cancel { id, .. } => panic!("CANCEL sent for stream {id}"),
+                    Message::Stream { id, flags, .. } if flags & STREAM_DESTROY != 0 => {
+                        assert_eq!(flags, STREAM_RESPONSE | STREAM_DESTROY | STREAM_ERROR);
+                        destroyed.push(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("both streams must be destroyed");
+    assert_eq!(destroyed, [1, 2]);
+}
+
+/// The client gives up before the server handler opens its response stream.
+#[tokio::test]
+async fn ending_a_stream_before_the_server_opens_it_cancels_the_handler() {
+    let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
+    let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+    let open = Arc::new(Notify::new());
+    let opened = Arc::clone(&open);
+    let (report_tx, mut report_rx) = mpsc::unbounded_channel();
+
+    let mut router = CommandRouter::new();
+    router.on_request(1, |mut req| async move {
+        let data = req.into_data();
+        let _ = req.reply(data);
+    });
+    router.on_request(2, move |req| {
+        let (opened, report) = (Arc::clone(&opened), report_tx.clone());
+        async move {
+            opened.notified().await;
+            let cancelled = req.is_cancelled();
+            let mut out = req.create_response_stream().await.unwrap();
+            let write = tokio::time::timeout(
+                Duration::from_secs(1),
+                out.write(Bytes::from(vec![0; 65_536])),
+            );
+            let _ = report.send((cancelled, matches!(write.await, Ok(Err(_)))));
+        }
+    });
+    let _server = Rpc::from_channels(s2c_tx, c2s_rx, Arc::new(router), Options::default());
+    let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
+
+    drop(client.request_stream(2, Bytes::new()).await.unwrap());
+    // Frames keep their order: once this has its answer, the server has read the destroy.
+    client.request(1, Bytes::new()).await.unwrap();
+    open.notify_one();
+
+    let (cancelled, write_refused) = report_rx.recv().await.unwrap();
+    assert!(cancelled, "the handler must learn that the client left");
+    assert!(write_refused, "a stream that nobody reads must refuse data");
+}
+
+/// The open is already on its way when the client drops the stream.
+#[tokio::test]
+async fn a_late_open_of_a_dropped_stream_is_destroyed_not_accepted() {
+    let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel();
+    let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
+    let client = Rpc::client_from_channels(c2s_tx, s2c_rx, Options::default());
+    drop(client.request_stream(1, Bytes::new()).await.unwrap());
+    let open = Message::Response {
+        id: 1,
+        stream: STREAM_OPEN,
+        error: None,
+        data: None,
+    };
+    s2c_tx.send(encode_frame(&open)).unwrap();
+
+    let mut splitter = FrameSplitter::new(DEFAULT_MAX_FRAME_SIZE);
+    let mut destroys = 0;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while destroys < 2 {
+            for msg in splitter.push(&c2s_rx.recv().await.unwrap()).unwrap() {
+                if let Message::Stream { flags, .. } = msg {
+                    assert_eq!(
+                        flags & STREAM_OPEN,
+                        0,
+                        "the client accepted a stream it had dropped"
+                    );
+                    destroys += usize::from(flags & STREAM_DESTROY != 0);
+                }
+            }
+        }
+    })
+    .await
+    .expect("one destroy for the drop and one for the late open");
+}
+
+#[tokio::test]
+async fn peer_destroy_wakes_request_body_reader() {
+    use bare_rpc::STREAM_REQUEST;
+
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let (peer, rx) = mpsc::unbounded_channel();
+    let mut router = CommandRouter::new();
+    router.on_request(1, |mut req| async move {
+        let mut body = req.take_request_stream().unwrap();
+        let result = body.next().await;
+        let cancelled = matches!(result, Some(Err(RpcError::Cancelled(_))));
+        req.reply(Bytes::from(vec![u8::from(cancelled)])).unwrap();
+    });
+    let _server = Rpc::from_channels(tx, rx, Arc::new(router), Options::default());
+    peer.send(encode_frame(&Message::Request {
+        id: 1,
+        command: 1,
+        stream: STREAM_OPEN,
+        data: None,
+    }))
+    .unwrap();
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Stream { flags, .. } if flags == STREAM_REQUEST | STREAM_OPEN
+    ));
+    peer.send(encode_frame(&Message::Stream {
+        id: 1,
+        flags: STREAM_REQUEST | STREAM_DESTROY,
+        error: None,
+        data: None,
+    }))
+    .unwrap();
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Stream { flags, .. } if flags == STREAM_REQUEST | STREAM_DESTROY | STREAM_ERROR
+    ));
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Response { data: Some(bytes), .. } if bytes.as_ref() == [1]
+    ));
 }
 
 #[tokio::test]
@@ -380,11 +744,15 @@ async fn stream_destroy_without_cancel_does_not_deadlock_session() {
         while !saw_chunk {
             let bytes = s2c_rx.recv().await.expect("server channel open");
             for msg in splitter.push(&bytes).unwrap() {
-                if let Message::Stream { id: 1, data: Some(d), .. } = msg {
-                    if d == Bytes::from_static(b"chunk-0") {
-                        saw_chunk = true;
-                        break;
-                    }
+                if let Message::Stream {
+                    id: 1,
+                    data: Some(d),
+                    ..
+                } = msg
+                    && d == Bytes::from_static(b"chunk-0")
+                {
+                    saw_chunk = true;
+                    break;
                 }
             }
         }
@@ -420,7 +788,12 @@ async fn stream_destroy_without_cancel_does_not_deadlock_session() {
         loop {
             let bytes = s2c_rx.recv().await.expect("server channel open");
             for msg in splitter.push(&bytes).unwrap() {
-                if let Message::Response { id: 2, data: Some(d), .. } = msg {
+                if let Message::Response {
+                    id: 2,
+                    data: Some(d),
+                    ..
+                } = msg
+                {
                     return d;
                 }
             }
@@ -474,7 +847,14 @@ async fn stream_pause_then_destroy_unblocks_writer_and_keeps_session_live() {
         loop {
             let bytes = s2c_rx.recv().await.expect("server channel open");
             for msg in splitter.push(&bytes).unwrap() {
-                if matches!(msg, Message::Stream { id: 1, data: Some(_), .. }) {
+                if matches!(
+                    msg,
+                    Message::Stream {
+                        id: 1,
+                        data: Some(_),
+                        ..
+                    }
+                ) {
                     return;
                 }
             }
@@ -519,7 +899,12 @@ async fn stream_pause_then_destroy_unblocks_writer_and_keeps_session_live() {
         loop {
             let bytes = s2c_rx.recv().await.expect("server channel open");
             for msg in splitter.push(&bytes).unwrap() {
-                if let Message::Response { id: 2, data: Some(d), .. } = msg {
+                if let Message::Response {
+                    id: 2,
+                    data: Some(d),
+                    ..
+                } = msg
+                {
                     return d;
                 }
             }

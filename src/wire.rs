@@ -169,7 +169,9 @@ pub fn encode_frame(msg: &Message) -> Bytes {
 /// - Rejects unknown message types outside 1..=4 with `RpcError::UnknownMessage`.
 pub fn decode_frame(buf: Bytes, max_frame_size: usize) -> Result<(Message, usize)> {
     if buf.len() < 4 {
-        return Err(RpcError::MalformedFrame("truncated frame length prefix".into()));
+        return Err(RpcError::MalformedFrame(
+            "truncated frame length prefix".into(),
+        ));
     }
     let body_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let total = 4usize
@@ -201,11 +203,7 @@ fn decode_body(body: Bytes) -> Result<Message> {
         TYPE_REQUEST => {
             let command = r.uint()?;
             let stream = r.uint()?;
-            let data = if stream == 0 {
-                Some(r.buffer()?)
-            } else {
-                None
-            };
+            let data = if stream == 0 { Some(r.buffer()?) } else { None };
             Ok(Message::Request {
                 id,
                 command,
