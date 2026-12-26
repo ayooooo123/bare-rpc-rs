@@ -73,14 +73,20 @@ impl fmt::Display for RpcError {
             Self::UnknownMessage(t) => write!(f, "unknown bare-rpc message type '{t}'"),
             Self::MalformedFrame(msg) => write!(f, "malformed bare-rpc frame: {msg}"),
             Self::StreamOverflow { buffered, limit } => {
-                write!(f, "stream buffered {buffered} bytes exceeding limit of {limit}")
+                write!(
+                    f,
+                    "stream buffered {buffered} bytes exceeding limit of {limit}"
+                )
             }
             Self::TooManyPending { limit } => {
                 write!(f, "too many pending responses (limit {limit})")
             }
             Self::Remote(err) => write!(f, "remote error: {err}"),
             Self::Cancelled(err) => write!(f, "request cancelled: {err}"),
-            Self::UnexpectedStream => write!(f, "peer replied with a stream where unary data was expected"),
+            Self::UnexpectedStream => write!(
+                f,
+                "peer replied with a stream where unary data was expected"
+            ),
             Self::AlreadySent => write!(f, "request or response already sent"),
             Self::AlreadyReceived => write!(f, "response or stream already consumed"),
             Self::Closed => write!(f, "bare-rpc session closed"),

@@ -13,8 +13,8 @@ use crate::error::{RemoteError, Result, RpcError};
 use crate::stream::{IncomingStream, IncomingStreamInner, OutgoingStream, OutgoingStreamInner};
 use crate::wire::{
     DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, MAX_PENDING_RESPONSES,
-    Message, STREAM_CLOSE, STREAM_DATA, STREAM_DESTROY, STREAM_END, STREAM_ERROR, STREAM_OPEN,
-    STREAM_PAUSE, STREAM_REQUEST, STREAM_RESPONSE, STREAM_RESUME, encode_frame,
+    Message, STREAM_CLOSE, STREAM_DESTROY, STREAM_END, STREAM_ERROR, STREAM_OPEN, STREAM_PAUSE,
+    STREAM_REQUEST, STREAM_RESPONSE, STREAM_RESUME, encode_frame,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -37,7 +37,7 @@ impl Default for Options {
     }
 }
 
-/// Signal resolved when the remote peer sends `CANCEL = 4` for an in-flight request.
+/// Signals request cancellation, response reader destruction, or transport closure.
 #[derive(Clone)]
 pub struct CancelSignal {
     cancelled: Arc<AtomicBool>,
@@ -416,9 +416,8 @@ impl Rpc {
                             data,
                         } => {
                             if id == 0 {
-                                session_err = Some(RpcError::MalformedFrame(
-                                    "response with id 0".into(),
-                                ));
+                                session_err =
+                                    Some(RpcError::MalformedFrame("response with id 0".into()));
                                 break;
                             }
                             let entry = pending_r.lock().await.remove(&id);
@@ -441,7 +440,7 @@ impl Rpc {
                                 Some(PendingOutbound::Stream(inner)) => {
                                     if let Some(err) = error {
                                         inner.push_error(RpcError::Remote(err)).await;
-                                    } else if stream == STREAM_OPEN && inner.is_abandoned() {
+                                    } else if stream == STREAM_OPEN && inner.is_destroyed() {
                                         // The first destroy may have come before the peer had a stream.
                                         let _ = rpc_outbound.send(Message::Stream {
                                             id,
@@ -462,10 +461,10 @@ impl Rpc {
                                             data: None,
                                         });
                                     } else {
-                                        if let Some(bytes) = data {
-                                            if !bytes.is_empty() {
-                                                let _ = inner.push_data(bytes).await;
-                                            }
+                                        if let Some(bytes) = data
+                                            && !bytes.is_empty()
+                                        {
+                                            let _ = inner.push_data(bytes).await;
                                         }
                                         inner.push_end().await;
                                     }
@@ -480,116 +479,83 @@ impl Rpc {
                             data,
                         } => {
                             if id == 0 {
-                                session_err = Some(RpcError::MalformedFrame(
-                                    "stream frame with id 0".into(),
-                                ));
+                                session_err =
+                                    Some(RpcError::MalformedFrame("stream frame with id 0".into()));
                                 break;
                             }
                             let is_response = (flags & STREAM_RESPONSE) != 0;
                             let is_request = (flags & STREAM_REQUEST) != 0;
 
-                            if is_response {
-                                // Response-direction control frames from client -> server (PAUSE/RESUME/DESTROY)
-                                let closing = (flags & (STREAM_DESTROY | STREAM_CLOSE)) != 0;
-                                // The reader of our stream ends it with DESTROY, maybe before the handler
-                                // has opened it. CLOSE comes from the writer of a stream that we read.
-                                if (flags & STREAM_DESTROY) != 0 {
-                                    let maybe_cancel = active_cancels.lock().await.get(&id).cloned();
-                                    if let Some(cancel) = maybe_cancel {
-                                        let reason = error
-                                            .clone()
-                                            .unwrap_or_else(|| RemoteError::cancelled("stream destroyed by peer"));
+                            // Both peers allocate ids from 1. A reader's DESTROY targets
+                            // only a writer; a writer's CLOSE targets only a reader.
+                            if flags & STREAM_DESTROY != 0 {
+                                if is_response {
+                                    let cancel = active_cancels.lock().await.get(&id).cloned();
+                                    if let Some(cancel) = cancel {
+                                        let reason = error.unwrap_or_else(|| {
+                                            RemoteError::cancelled("stream destroyed by peer")
+                                        });
                                         cancel.trigger(reason).await;
                                     }
-                                }
-                                let maybe_out = {
-                                    let mut map = outgoing_resp_streams.lock().await;
-                                    if closing {
-                                        map.remove(&id)
-                                    } else {
-                                        map.get(&id).cloned()
-                                    }
-                                };
-                                if let Some(out_inner) = maybe_out {
-                                    if (flags & STREAM_PAUSE) != 0 {
-                                        out_inner.set_paused(true);
-                                    }
-                                    if (flags & STREAM_RESUME) != 0 {
-                                        out_inner.set_paused(false);
-                                    }
-                                    if closing {
-                                        out_inner.mark_destroyed();
+                                    if let Some(out) =
+                                        outgoing_resp_streams.lock().await.remove(&id)
+                                    {
+                                        out.mark_destroyed();
                                     }
                                 }
-                                // Response-direction data/end/error from server -> client
-                                let maybe_in = match pending_r.lock().await.get(&id) {
-                                    Some(PendingOutbound::Stream(s)) => Some(Arc::clone(s)),
+                                continue;
+                            }
+                            if flags & (STREAM_PAUSE | STREAM_RESUME) != 0 {
+                                if is_response
+                                    && let Some(out) = outgoing_resp_streams.lock().await.get(&id)
+                                {
+                                    out.set_paused(flags & STREAM_PAUSE != 0);
+                                }
+                                continue;
+                            }
+                            let terminal = flags & (STREAM_ERROR | STREAM_END | STREAM_CLOSE) != 0;
+                            let reader = if is_response {
+                                let mut map = pending_r.lock().await;
+                                match map.get(&id) {
+                                    Some(PendingOutbound::Stream(inner)) => {
+                                        let inner = Arc::clone(inner);
+                                        if terminal {
+                                            map.remove(&id);
+                                        }
+                                        Some(inner)
+                                    }
                                     _ => None,
-                                };
-                                if let Some(in_inner) = maybe_in {
-                                    if (flags & STREAM_ERROR) != 0 {
-                                        let err = error.unwrap_or_else(|| RemoteError::new("stream error"));
-                                        in_inner.push_error(RpcError::Remote(err)).await;
-                                        pending_r.lock().await.remove(&id);
-                                    } else if (flags & STREAM_DESTROY) != 0 {
-                                        in_inner
-                                            .push_error(RpcError::Cancelled(
-                                                RemoteError::cancelled("stream destroyed by peer"),
-                                            ))
-                                            .await;
-                                        pending_r.lock().await.remove(&id);
-                                    } else {
-                                        if (flags & STREAM_DATA) != 0 {
-                                            if let Some(bytes) = data {
-                                                if let Err(overflow) = in_inner.push_data(bytes).await {
-                                                    session_err = Some(overflow);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if (flags & (STREAM_END | STREAM_CLOSE)) != 0 {
-                                            in_inner.push_end().await;
-                                            pending_r.lock().await.remove(&id);
-                                        }
-                                    }
                                 }
                             } else if is_request {
-                                let maybe_req_in =
-                                    incoming_req_streams.lock().await.get(&id).cloned();
-                                if let Some(in_inner) = maybe_req_in {
-                                    if (flags & STREAM_ERROR) != 0 {
-                                        let err = error.unwrap_or_else(|| RemoteError::new("request stream error"));
-                                        in_inner.push_error(RpcError::Remote(err)).await;
-                                        incoming_req_streams.lock().await.remove(&id);
-                                    } else if (flags & STREAM_DESTROY) != 0 {
-                                        in_inner
-                                            .push_error(RpcError::Cancelled(
-                                                RemoteError::cancelled("request stream destroyed"),
-                                            ))
-                                            .await;
-                                        incoming_req_streams.lock().await.remove(&id);
-                                    } else {
-                                        if (flags & STREAM_DATA) != 0 {
-                                            if let Some(bytes) = data {
-                                                if let Err(overflow) = in_inner.push_data(bytes).await {
-                                                    session_err = Some(overflow);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if (flags & (STREAM_END | STREAM_CLOSE)) != 0 {
-                                            in_inner.push_end().await;
-                                            incoming_req_streams.lock().await.remove(&id);
-                                        }
-                                    }
+                                let mut map = incoming_req_streams.lock().await;
+                                if terminal {
+                                    map.remove(&id)
+                                } else {
+                                    map.get(&id).cloned()
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(reader) = reader {
+                                if let Some(error) = error {
+                                    reader.push_error(RpcError::Remote(error)).await;
+                                    continue;
+                                }
+                                if let Some(bytes) = data
+                                    && let Err(overflow) = reader.push_data(bytes).await
+                                {
+                                    session_err = Some(overflow);
+                                    break;
+                                }
+                                if terminal {
+                                    reader.push_end().await;
                                 }
                             }
                         }
                         Message::Cancel { id, error } => {
                             if id == 0 {
-                                session_err = Some(RpcError::MalformedFrame(
-                                    "cancel with id 0".into(),
-                                ));
+                                session_err =
+                                    Some(RpcError::MalformedFrame("cancel with id 0".into()));
                                 break;
                             }
                             let maybe_cancel = active_cancels.lock().await.get(&id).cloned();
