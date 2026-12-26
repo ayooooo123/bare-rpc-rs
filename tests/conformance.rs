@@ -598,6 +598,48 @@ async fn a_late_open_of_a_dropped_stream_is_destroyed_not_accepted() {
 }
 
 #[tokio::test]
+async fn peer_destroy_wakes_request_body_reader() {
+    use bare_rpc::STREAM_REQUEST;
+
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let (peer, rx) = mpsc::unbounded_channel();
+    let mut router = CommandRouter::new();
+    router.on_request(1, |mut req| async move {
+        let mut body = req.take_request_stream().unwrap();
+        let result = body.next().await;
+        let cancelled = matches!(result, Some(Err(RpcError::Cancelled(_))));
+        req.reply(Bytes::from(vec![u8::from(cancelled)])).unwrap();
+    });
+    let _server = Rpc::from_channels(tx, rx, Arc::new(router), Options::default());
+    peer.send(encode_frame(&Message::Request {
+        id: 1,
+        command: 1,
+        stream: STREAM_OPEN,
+        data: None,
+    }))
+    .unwrap();
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Stream { flags, .. } if flags == STREAM_REQUEST | STREAM_OPEN
+    ));
+    peer.send(encode_frame(&Message::Stream {
+        id: 1,
+        flags: STREAM_REQUEST | STREAM_DESTROY,
+        error: None,
+        data: None,
+    }))
+    .unwrap();
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Stream { flags, .. } if flags == STREAM_REQUEST | STREAM_DESTROY | STREAM_ERROR
+    ));
+    assert!(matches!(
+        next_frame(&mut frames).await,
+        Message::Response { data: Some(bytes), .. } if bytes.as_ref() == [1]
+    ));
+}
+
+#[tokio::test]
 async fn stream_destroy_without_cancel_does_not_deadlock_session() {
     let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
     let (s2c_tx, mut s2c_rx) = mpsc::unbounded_channel();

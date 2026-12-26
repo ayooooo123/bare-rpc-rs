@@ -502,6 +502,18 @@ impl Rpc {
                                     {
                                         out.mark_destroyed();
                                     }
+                                } else if is_request {
+                                    // Older peers also abort request bodies with DESTROY.
+                                    let reader = incoming_req_streams.lock().await.remove(&id);
+                                    if let Some(reader) = reader {
+                                        let err = match error {
+                                            Some(err) => RpcError::Remote(err),
+                                            None => RpcError::Cancelled(RemoteError::cancelled(
+                                                "request stream destroyed",
+                                            )),
+                                        };
+                                        reader.push_error(err).await;
+                                    }
                                 }
                                 continue;
                             }
