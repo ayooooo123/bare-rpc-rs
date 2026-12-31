@@ -30,6 +30,14 @@ impl RemoteError {
         Self::with_code(message, "CANCELLED", 0)
     }
 
+    pub(crate) fn message_too_large(size: usize) -> Self {
+        Self::with_code(
+            format!("Message too large: {size} bytes"),
+            "MESSAGE_TOO_LARGE",
+            0,
+        )
+    }
+
     pub fn unknown_command(command: u64) -> Self {
         Self::with_code(format!("Unknown command '{command}'"), "UNKNOWN_COMMAND", 0)
     }

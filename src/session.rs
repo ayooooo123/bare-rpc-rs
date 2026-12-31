@@ -12,9 +12,9 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use crate::error::{RemoteError, Result, RpcError};
 use crate::stream::{IncomingStream, IncomingStreamInner, OutgoingStream, OutgoingStreamInner};
 use crate::wire::{
-    DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_FRAME_SIZE, FrameSplitter, MAX_PENDING_RESPONSES,
-    Message, STREAM_CLOSE, STREAM_DESTROY, STREAM_END, STREAM_ERROR, STREAM_OPEN, STREAM_PAUSE,
-    STREAM_REQUEST, STREAM_RESPONSE, STREAM_RESUME, encode_frame,
+    DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_FRAME_SIZE, Frame, FrameSplitter,
+    MAX_PENDING_RESPONSES, Message, STREAM_CLOSE, STREAM_DESTROY, STREAM_END, STREAM_ERROR,
+    STREAM_OPEN, STREAM_PAUSE, STREAM_REQUEST, STREAM_RESPONSE, STREAM_RESUME, encode_frame,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -354,15 +354,58 @@ impl Rpc {
             let mut rx = rx;
             let mut session_err: Option<RpcError> = None;
 
-            while let Some(chunk) = rx.recv().await {
-                let messages = match splitter.push(&chunk) {
-                    Ok(msgs) => msgs,
-                    Err(err) => {
-                        session_err = Some(err);
-                        break;
-                    }
-                };
-                for msg in messages {
+            while let Some(mut chunk) = rx.recv().await {
+                loop {
+                    let msg = match splitter.next_frame() {
+                        Ok(Some(Frame::Message(msg))) => msg,
+                        Ok(Some(Frame::Oversized { request, id, size })) => {
+                            eprintln!(
+                                "bare-rpc: refused a {} of {size} bytes, id {id}, limit {}",
+                                if request { "request" } else { "response" },
+                                opts.max_frame_size
+                            );
+                            if request {
+                                // Id 0 is an event: its sender waits for no answer.
+                                if id != 0 {
+                                    let _ = rpc_outbound.send(Message::Response {
+                                        id,
+                                        stream: 0,
+                                        error: Some(RemoteError::message_too_large(size)),
+                                        data: None,
+                                    });
+                                }
+                                continue;
+                            }
+                            if id == 0 {
+                                session_err =
+                                    Some(RpcError::MalformedFrame("response with id 0".into()));
+                                break;
+                            }
+                            let err = RpcError::FrameTooLarge {
+                                size,
+                                limit: opts.max_frame_size,
+                            };
+                            let entry = pending_r.lock().remove(&id);
+                            match entry {
+                                Some(PendingOutbound::Unary(tx_one)) => {
+                                    let _ = tx_one.send(Err(err));
+                                }
+                                Some(PendingOutbound::Stream(inner)) => inner.push_error(err).await,
+                                None => {}
+                            }
+                            continue;
+                        }
+                        Ok(None) if chunk.is_empty() => break,
+                        // In pieces, so that a big message to drop is never copied whole.
+                        Ok(None) => {
+                            splitter.feed(&chunk.split_to(chunk.len().min(64 * 1024)));
+                            continue;
+                        }
+                        Err(err) => {
+                            session_err = Some(err);
+                            break;
+                        }
+                    };
                     match msg {
                         Message::Request {
                             id,
@@ -600,6 +643,9 @@ impl Rpc {
                 ));
             }
             closed_r.store(true, Ordering::SeqCst);
+            if let Some(err) = &session_err {
+                eprintln!("bare-rpc: session closed: {err}");
+            }
 
             let fail_reason = session_err
                 .map(|e| e.to_string())
