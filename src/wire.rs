@@ -371,7 +371,8 @@ impl FrameSplitter {
         };
         let id = r.uint()?;
         let here = total.min(self.buf.len());
-        self.buf.advance(here);
+        // A new buffer, because the old one may have grown to the size of this frame.
+        self.buf = BytesMut::from(&self.buf[here..]);
         self.dropping = total - here;
         Ok(Some(Frame::Oversized {
             request,
