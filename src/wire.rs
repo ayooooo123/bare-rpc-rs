@@ -274,11 +274,31 @@ fn decode_body(body: Bytes) -> Result<Message> {
     }
 }
 
+/// Bytes that hold the type and id of a message: one byte for a known type, at most nine for an id.
+const HEAD_LEN: usize = 10;
+/// A length over this many times the limit is taken for garbage, not for a message to drop
+/// (256 MiB at the default limit).
+const MAX_DROPPED_FACTOR: usize = 16;
+
+/// One step of [`FrameSplitter::next_frame`].
+#[derive(Debug)]
+pub(crate) enum Frame {
+    Message(Message),
+    /// A request or response over the limit. The splitter drops its bytes as they come.
+    Oversized {
+        request: bool,
+        id: u64,
+        size: usize,
+    },
+}
+
 /// Amortized streaming frame splitter enforcing `max_frame_size` as soon as the
 /// 4-byte length prefix arrives.
 pub struct FrameSplitter {
     buf: BytesMut,
     max_frame_size: usize,
+    /// Bytes of an oversized frame that are still to come.
+    dropping: usize,
 }
 
 impl FrameSplitter {
@@ -287,38 +307,89 @@ impl FrameSplitter {
         Self {
             buf: BytesMut::with_capacity(64 * 1024),
             max_frame_size,
+            dropping: 0,
         }
     }
 
     /// Feeds incoming bytes and yields all complete decoded frames in order.
+    /// Any frame over the limit is an error here; a session refuses single messages instead.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Message>> {
-        self.buf.extend_from_slice(chunk);
+        self.feed(chunk);
         let mut out = Vec::new();
-        while self.buf.len() >= 4 {
-            let body_len =
-                u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
-            let total = 4usize
-                .checked_add(body_len)
-                .ok_or_else(|| RpcError::MalformedFrame("frame length overflow".into()))?;
-            if total > self.max_frame_size {
-                return Err(RpcError::FrameTooLarge {
-                    size: total,
-                    limit: self.max_frame_size,
-                });
+        while let Some(frame) = self.next_frame()? {
+            match frame {
+                Frame::Message(msg) => out.push(msg),
+                Frame::Oversized { size, .. } => return Err(self.too_large(size)),
             }
-            if self.buf.len() < total {
-                break;
-            }
-            let frame = self.buf.split_to(total).freeze();
-            let msg = decode_body(frame.slice(4..))?;
-            out.push(msg);
         }
         Ok(out)
     }
 
+    /// Takes in bytes for [`Self::next_frame`], without those of an oversized frame.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        let dropped = self.dropping.min(chunk.len());
+        self.dropping -= dropped;
+        self.buf.extend_from_slice(&chunk[dropped..]);
+    }
+
+    /// Decodes the next frame, so that a caller handles each message before a later one can fail.
+    /// `None`: more bytes are needed. After an error the stream cannot be read further.
+    pub(crate) fn next_frame(&mut self) -> Result<Option<Frame>> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let body_len =
+            u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let total = 4usize
+            .checked_add(body_len)
+            .ok_or_else(|| RpcError::MalformedFrame("frame length overflow".into()))?;
+        if total > self.max_frame_size {
+            return self.refuse(total);
+        }
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let frame = self.buf.split_to(total).freeze();
+        decode_body(frame.slice(4..)).map(|msg| Some(Frame::Message(msg)))
+    }
+
+    /// Only a request or a response can be refused alone: without a stream piece, its reader would
+    /// see a hole, and a lost cancel would leave work running.
+    fn refuse(&mut self, total: usize) -> Result<Option<Frame>> {
+        if total > self.max_frame_size.saturating_mul(MAX_DROPPED_FACTOR) {
+            return Err(self.too_large(total));
+        }
+        let head = total.min(4 + HEAD_LEN);
+        if self.buf.len() < head {
+            return Ok(None);
+        }
+        let mut r = Reader::new(Bytes::copy_from_slice(&self.buf[4..head]));
+        let request = match r.uint()? {
+            TYPE_REQUEST => true,
+            TYPE_RESPONSE => false,
+            _ => return Err(self.too_large(total)),
+        };
+        let id = r.uint()?;
+        let here = total.min(self.buf.len());
+        self.buf.advance(here);
+        self.dropping = total - here;
+        Ok(Some(Frame::Oversized {
+            request,
+            id,
+            size: total,
+        }))
+    }
+
+    fn too_large(&self, size: usize) -> RpcError {
+        RpcError::FrameTooLarge {
+            size,
+            limit: self.max_frame_size,
+        }
+    }
+
     /// True if partial unread bytes remain when the transport closes.
     pub fn has_partial(&self) -> bool {
-        !self.buf.is_empty()
+        !self.buf.is_empty() || self.dropping > 0
     }
 
     pub fn remaining(&self) -> usize {
