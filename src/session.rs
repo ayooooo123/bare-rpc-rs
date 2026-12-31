@@ -354,8 +354,7 @@ impl Rpc {
             let mut rx = rx;
             let mut session_err: Option<RpcError> = None;
 
-            while let Some(chunk) = rx.recv().await {
-                splitter.feed(&chunk);
+            while let Some(mut chunk) = rx.recv().await {
                 loop {
                     let msg = match splitter.next_frame() {
                         Ok(Some(Frame::Message(msg))) => msg,
@@ -396,7 +395,12 @@ impl Rpc {
                             }
                             continue;
                         }
-                        Ok(None) => break,
+                        Ok(None) if chunk.is_empty() => break,
+                        // In pieces, so that a big message to drop is never copied whole.
+                        Ok(None) => {
+                            splitter.feed(&chunk.split_to(chunk.len().min(64 * 1024)));
+                            continue;
+                        }
                         Err(err) => {
                             session_err = Some(err);
                             break;
