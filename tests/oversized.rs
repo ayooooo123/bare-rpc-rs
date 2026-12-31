@@ -137,8 +137,26 @@ async fn an_oversized_request_is_refused_and_the_next_one_runs() {
 async fn the_refusal_does_not_wait_for_the_rest_of_the_request() {
     let mut s = raw();
     let big = request(1, 1, &[7; 500]);
-    s.to.send(big.slice(..14)).unwrap();
+    s.to.send(big.slice(..22)).unwrap();
     assert_eq!(s.next().await, answer(1, Some(too_large(big.len()))));
+}
+
+#[tokio::test]
+async fn an_oversized_request_with_a_wide_type_and_id_is_refused() {
+    let mut head = vec![0xff];
+    head.extend(TYPE_REQUEST.to_le_bytes());
+    head.push(0xff);
+    head.extend(5u64.to_le_bytes());
+    let big = frame(500, &head);
+    let bytes = [&big[..], &request(6, 1, b"x")[..]].concat();
+    for step in [1, 14, bytes.len()] {
+        let mut s = raw();
+        for part in bytes.chunks(step) {
+            s.to.send(Bytes::copy_from_slice(part)).unwrap();
+        }
+        assert_eq!(s.next().await, answer(5, Some(too_large(500))));
+        assert_eq!(s.next().await, answer(6, None), "chunks of {step}");
+    }
 }
 
 #[tokio::test]
@@ -164,6 +182,7 @@ async fn an_oversized_event_is_dropped_without_an_answer() {
 #[tokio::test]
 async fn oversized_requests_in_a_row_are_each_refused_up_to_the_drop_limit() {
     let mut s = raw();
+    // The first is shorter than what follows it, the second longer: both ways to drop a frame.
     let request_type = TYPE_REQUEST as u8;
     let first = frame(LIMIT + 1, &[request_type, 1]);
     let second = frame(LIMIT * 16, &[request_type, 2]);

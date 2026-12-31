@@ -274,8 +274,8 @@ fn decode_body(body: Bytes) -> Result<Message> {
     }
 }
 
-/// Bytes that hold the type and id of a message: one byte for a known type, at most nine for an id.
-const HEAD_LEN: usize = 10;
+/// Bytes that hold the type and id of a message: at most nine each, as a peer may write them wide.
+const HEAD_LEN: usize = 18;
 /// A length over this many times the limit is taken for garbage, not for a message to drop
 /// (256 MiB at the default limit).
 const MAX_DROPPED_FACTOR: usize = 16;
@@ -371,8 +371,13 @@ impl FrameSplitter {
         };
         let id = r.uint()?;
         let here = total.min(self.buf.len());
-        // A new buffer, because the old one may have grown to the size of this frame.
-        self.buf = BytesMut::from(&self.buf[here..]);
+        if self.buf.len() - here <= here {
+            // Frees a buffer that may have grown to the size of this frame. Copies no more bytes
+            // than it drops, so many such frames in one chunk stay cheap.
+            self.buf = BytesMut::from(&self.buf[here..]);
+        } else {
+            self.buf.advance(here);
+        }
         self.dropping = total - here;
         Ok(Some(Frame::Oversized {
             request,
